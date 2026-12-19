@@ -2639,6 +2639,12 @@ function mergeShells(mesh, comp, opts) {
     if (Math.abs(p0) + Math.abs(p1) + Math.abs(p2) < 9007199254740992) return Bg(p0 + p1 + p2);
     return Bg(N[f * 3]) * Bg(QI[v * 3] - QI[a]) + Bg(N[f * 3 + 1]) * Bg(QI[v * 3 + 1] - QI[a + 1]) + Bg(N[f * 3 + 2]) * Bg(QI[v * 3 + 2] - QI[a + 2]);
   };
+  // the exact plane value as a double when it is exact (see planeBig), else NaN
+  const planeD = (v, f) => {
+    const a = F0[f * 3] * 3;
+    const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
+    return Math.abs(p0) + Math.abs(p1) + Math.abs(p2) < 9007199254740992 ? p0 + p1 + p2 : NaN;
+  };
   const planeSign = (v, f) => {
     const a = F0[f * 3] * 3;
     const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
@@ -2744,6 +2750,47 @@ function mergeShells(mesh, comp, opts) {
       }
     }
   }
+  // For the pair (f, g) of the loop below: true when f and g share exactly one vertex v, v is f's only vertex on g's
+  // plane, the other two (u, w) lie strictly on opposite sides of it, and the point X where u-w crosses the plane is
+  // strictly outside one of g's two edge lines through v. Then clip(g, v, X) returns null: v is on both lines, so a
+  // crossing of either is at the parameter 0 and leaves an empty interval. orient(a, b, X) is affine in X, and
+  // X = (du w - dw u) / (du - dw) with du, dw the plane values of u and w: its sign is that of
+  // (du orient(a, b, w) - dw orient(a, b, u)) times that of du (du and dw have opposite signs). Exact: the
+  // orientations of original vertices are exact in doubles, the products are decided by a float filter with a wide
+  // margin, and BigInt is used when it cannot decide.
+  const sharedCornerMiss = (fa, sf, g) => {
+    let iv = -1;
+    for (let i = 0; i < 3; i++) if (sf[i] === 0) { if (iv >= 0) return false; iv = i; }
+    if (iv < 0) return false;
+    const v = fa[iv], u = fa[iv === 2 ? 0 : iv + 1], w = fa[iv === 0 ? 2 : iv - 1];
+    if (sf[iv === 2 ? 0 : iv + 1] * sf[iv === 0 ? 2 : iv - 1] >= 0) return false;
+    const h0 = F0[g * 3], h1 = F0[g * 3 + 1], h2 = F0[g * 3 + 2];
+    if (v !== h0 && v !== h1 && v !== h2) return false;
+    if (u === h0 || u === h1 || u === h2 || w === h0 || w === h1 || w === h2) return false;
+    const k = KAX[g], sgn = orientSign(k, h0, h1, h2);
+    if (!sgn) return true;
+    const U = coordU(k), Wd = coordW(k);
+    let du = planeD(u, g), dw = planeD(w, g), bu = null, bw = null;
+    if (du !== du) { bu = planeBig(u, g); du = Number(bu); }
+    if (dw !== dw) { bw = planeBig(w, g); dw = Number(bw); }
+    const sdu = du > 0 ? 1 : -1;
+    for (let e = 0; e < 3; e++) {
+      const a = e === 0 ? h0 : e === 1 ? h1 : h2, b = e === 0 ? h1 : e === 1 ? h2 : h0;
+      if (a !== v && b !== v) continue;
+      const bU = QI[b * 3 + U] - QI[a * 3 + U], bW = QI[b * 3 + Wd] - QI[a * 3 + Wd];
+      const ou = bU * (QI[u * 3 + Wd] - QI[a * 3 + Wd]) - bW * (QI[u * 3 + U] - QI[a * 3 + U]);
+      const ow = bU * (QI[w * 3 + Wd] - QI[a * 3 + Wd]) - bW * (QI[w * 3 + U] - QI[a * 3 + U]);
+      const p1 = du * ow, p2 = dw * ou, val = p1 - p2, bound = 1e-14 * (Math.abs(p1) + Math.abs(p2));
+      let sv;
+      if (val > bound) sv = 1; else if (val < -bound) sv = -1;
+      else {
+        if (bu === null) bu = planeBig(u, g); if (bw === null) bw = planeBig(w, g);
+        const x = bu * Bg(ow) - bw * Bg(ou); sv = x > 0n ? 1 : x < 0n ? -1 : 0;
+      }
+      if (sv * sdu * sgn < 0) return true;
+    }
+    return false;
+  };
   tm.prep = Math.round(now() - T0);
   const selfCross = new Map(); stats.selfCrossingFaces = [];
   forEachOverlappingPair({ nf: nf0, nv: nv0, F: F0, V: VS, dead: dead0 }, (f, g) => {
@@ -2759,6 +2806,10 @@ function mergeShells(mesh, comp, opts) {
     }
     const sg = [planeSign(ga[0], f), planeSign(ga[1], f), planeSign(ga[2], f)];
     if ((sg[0] > 0 && sg[1] > 0 && sg[2] > 0) || (sg[0] < 0 && sg[1] < 0 && sg[2] < 0)) return;
+    // a pair sharing one vertex v, with f's other two vertices on opposite sides of g's plane: the chord is v-X (X on
+    // f's far edge) and the cut is empty when X lies outside g's corner at v (then the clip below returns nothing).
+    // That is decided without making X.
+    if (sharedCornerMiss(fa, sf, g)) return;
     // where f meets g's plane: its vertices on the plane and its edges that cross it
     const ends = [];
     for (let i = 0; i < 3; i++) if (!sf[i]) ends.push(fa[i]);

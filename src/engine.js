@@ -2057,6 +2057,25 @@ function findSelfIntersections(mesh, maxList, penTol) {
   return { pairs, faces: Uint32Array.from(faces), truncated: !done };
 }
 
+/* map from three non-negative int32 keys to a non-negative int32 value (open addressing, typed arrays) */
+class IntTripleMap {
+  constructor() { this.size = 1024; this.n = 0; this.alloc(); }
+  alloc() { this.ka = new Int32Array(this.size); this.kb = new Int32Array(this.size); this.kc = new Int32Array(this.size); this.val = new Int32Array(this.size).fill(-1); }
+  slot(a, b, c) { return mix3(a, b, c) & (this.size - 1); }
+  get(a, b, c) {
+    const m = this.size - 1; let h = mix3(a, b, c) & m;
+    while (true) { const v = this.val[h]; if (v < 0) return -1; if (this.ka[h] === a && this.kb[h] === b && this.kc[h] === c) return v; h = (h + 1) & m; }
+  }
+  set(a, b, c, v) {   // a new key (the callers set each key once)
+    if ((this.n + 1) * 2 > this.size) {
+      const { ka, kb, kc, val } = this; this.size *= 2; this.alloc();
+      for (let i = 0; i < val.length; i++) if (val[i] >= 0) this.put(ka[i], kb[i], kc[i], val[i]);
+    }
+    this.put(a, b, c, v); this.n++;
+  }
+  put(a, b, c, v) { const m = this.size - 1; let h = mix3(a, b, c) & m; while (this.val[h] >= 0) h = (h + 1) & m; this.ka[h] = a; this.kb[h] = b; this.kc[h] = c; this.val[h] = v; }
+}
+
 /* ============================================================ merging parts
    Exact union of overlapping shells (a mesh boolean). Every pair of crossing
    triangles is cut along its intersection segment; each resulting piece is kept
@@ -2496,18 +2515,27 @@ function mergeShells(mesh, comp, opts) {
     for (let f = 0; f < nf0; f++) for (let k = 0; k < 3; k++) vshell[F0[f * 3 + k]] = comp[f];
     const vp = new Int32Array(nv0); for (let i = 0; i < nv0; i++) vp[i] = i;
     const vf = (a) => { while (vp[a] !== a) { vp[a] = vp[vp[a]]; a = vp[a]; } return a; };
-    const cells = new Map(), inv = 1 / weldTol;
+    // vertices bucketed by the 32-bit cell key (a typed hash table: the same buckets a Map keyed by cellKey holds,
+    // each in ascending vertex order)
+    const inv = 1 / weldTol;
+    let nused = 0; for (let v = 0; v < nv0; v++) if (vshell[v] >= 0) nused++;
+    const hsize = nextPow2(Math.max(16, nused * 2)), hmask = hsize - 1;
+    const hHead = new Int32Array(hsize).fill(-1), vKey = new Int32Array(nv0), vNext = new Int32Array(nv0).fill(-1), hTail = new Int32Array(nv0);
+    const slotOf = (k) => (Math.imul(k, 0x9E3779B1) >>> 7) & hmask;
+    const bucket = (k) => { let h = slotOf(k); while (true) { const t = hHead[h]; if (t < 0 || vKey[t] === k) return h; h = (h + 1) & hmask; } };
     for (let v = 0; v < nv0; v++) {
       if (vshell[v] < 0) continue;
       const k = cellKey(Math.floor(V0[v * 3] * inv), Math.floor(V0[v * 3 + 1] * inv), Math.floor(V0[v * 3 + 2] * inv));
-      let a = cells.get(k); if (!a) cells.set(k, a = []); a.push(v);
+      vKey[v] = k;
+      const h = bucket(k), t = hHead[h];
+      if (t < 0) { hHead[h] = v; hTail[v] = v; } else { vNext[hTail[t]] = v; hTail[t] = v; }
     }
     for (let v = 0; v < nv0; v++) {
       if (vshell[v] < 0) continue;
       const cx = Math.floor(V0[v * 3] * inv), cy = Math.floor(V0[v * 3 + 1] * inv), cz = Math.floor(V0[v * 3 + 2] * inv);
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
-        const a = cells.get(cellKey(cx + dx, cy + dy, cz + dz)); if (!a) continue;
-        for (const o of a) {
+        const head = hHead[bucket(cellKey(cx + dx, cy + dy, cz + dz))]; if (head < 0) continue;
+        for (let o = head; o >= 0; o = vNext[o]) {
           if (o <= v || vshell[o] === vshell[v]) continue;
           const ex = V0[o * 3] - V0[v * 3], ey = V0[o * 3 + 1] - V0[v * 3 + 1], ez = V0[o * 3 + 2] - V0[v * 3 + 2];
           if (ex * ex + ey * ey + ez * ez > weldTol2) continue;
@@ -2569,25 +2597,57 @@ function mergeShells(mesh, comp, opts) {
   const QI = new Float64Array(nv0 * 3); for (let i = 0; i < nv0 * 3; i++) QI[i] = Math.round(VS[i] / q);
   // exact points: homogeneous BigInt (x, y, z, w), w > 0, reduced; original vertices keep their index with w = 1
   const PX = [], PY = [], PZ = [], PW = []; let DA = new Float64Array(Math.max(64, nv0 * 6)); let np = 0;
-  const pkey = new Map();
   const gcd = (a, b) => { if (a < 0n) a = -a; if (b < 0n) b = -b; while (b) { const t = a % b; a = b; b = t; } return a; };
+  let PU = new Uint8Array(Math.max(64, nv0 * 2));   // 1 where w = 1 (the approximate coordinates are then exact)
   const pushPoint = (x, y, z, w) => {
     if ((np + 1) * 3 > DA.length) { const t = new Float64Array(DA.length * 2); t.set(DA); DA = t; }
+    if (np + 1 > PU.length) { const t = new Uint8Array(PU.length * 2); t.set(PU); PU = t; }
+    PU[np] = w === 1n ? 1 : 0;
     PX.push(x); PY.push(y); PZ.push(z); PW.push(w);
     DA[np * 3] = Number(x) / Number(w); DA[np * 3 + 1] = Number(y) / Number(w); DA[np * 3 + 2] = Number(z) / Number(w);
     return np++;
   };
   for (let v = 0; v < nv0; v++) pushPoint(Bg(QI[v * 3]), Bg(QI[v * 3 + 1]), Bg(QI[v * 3 + 2]), 1n);
+  // pkey: the exact points by value (reduced x, y, z, w). A hash table on the approximate coordinates (a function of
+  // the reduced values, so equal points share a slot chain) holding point ids; a hit is confirmed exactly.
+  const pkNaN = new Map();
+  let pkSize = nextPow2(Math.max(64, nv0 * 2)), pkMask = pkSize - 1, pkTab = new Int32Array(pkSize).fill(-1), pkCount = 0;
+  const f64 = new Float64Array(1), u32 = new Uint32Array(f64.buffer);
+  const dblHash = (x) => { f64[0] = x; return Math.imul(u32[0] ^ Math.imul(u32[1], 0x85EBCA6B), 0xC2B2AE35); };
+  const pkSlot = (ax, ay, az) => mix3(dblHash(ax), dblHash(ay), dblHash(az)) & pkMask;
+  const pkInsert = (id) => {
+    if ((pkCount + 1) * 2 > pkSize) {
+      const old = pkTab; pkSize *= 2; pkMask = pkSize - 1; pkTab = new Int32Array(pkSize).fill(-1);
+      for (let i = 0; i < old.length; i++) { const t = old[i]; if (t < 0) continue; let h = pkSlot(DA[t * 3], DA[t * 3 + 1], DA[t * 3 + 2]); while (pkTab[h] >= 0) h = (h + 1) & pkMask; pkTab[h] = t; }
+    }
+    let h = pkSlot(DA[id * 3], DA[id * 3 + 1], DA[id * 3 + 2]); while (pkTab[h] >= 0) h = (h + 1) & pkMask; pkTab[h] = id; pkCount++;
+  };
+  // the id of the point (x, y, z, w) with approximate coordinates (ax, ay, az), or -1
+  const pkFind = (x, y, z, w, ax, ay, az) => {
+    let h = pkSlot(ax, ay, az);
+    while (true) {
+      const t = pkTab[h]; if (t < 0) return -1;
+      if (DA[t * 3] === ax && DA[t * 3 + 1] === ay && DA[t * 3 + 2] === az && PX[t] === x && PY[t] === y && PZ[t] === z && PW[t] === w) return t;
+      h = (h + 1) & pkMask;
+    }
+  };
   {
     const used = new Uint8Array(nv0); for (let i = 0; i < nf0 * 3; i++) used[F0[i]] = 1;
-    for (let v = 0; v < nv0; v++) if (used[v]) { const key = PX[v] + ',' + PY[v] + ',' + PZ[v] + ',1'; if (!pkey.has(key)) pkey.set(key, v); }
+    for (let v = 0; v < nv0; v++) if (used[v] && pkFind(PX[v], PY[v], PZ[v], 1n, DA[v * 3], DA[v * 3 + 1], DA[v * 3 + 2]) < 0) pkInsert(v);
   }
   const addExact = (x, y, z, w) => {
     if (w < 0n) { x = -x; y = -y; z = -z; w = -w; }
-    let g = gcd(gcd(x, y), gcd(z, w)); if (g > 1n) { x /= g; y /= g; z /= g; w /= g; }
-    const key = x + ',' + y + ',' + z + ',' + w;
-    let id = pkey.get(key); if (id !== undefined) return id;
-    id = pushPoint(x, y, z, w); pkey.set(key, id); return id;
+    // gcd of all four (stops as soon as it is 1: the same value as gcd(gcd(x, y), gcd(z, w)))
+    let g = gcd(w, x); if (g !== 1n) { g = gcd(g, y); if (g !== 1n) g = gcd(g, z); }
+    if (g > 1n) { x /= g; y /= g; z /= g; w /= g; }
+    const nw = Number(w), ax = Number(x) / nw, ay = Number(y) / nw, az = Number(z) / nw;
+    if (ax !== ax || ay !== ay || az !== az) {   // never for a real point (w > 0); kept by value all the same
+      const key = x + ',' + y + ',' + z + ',' + w;
+      let id = pkNaN.get(key); if (id !== undefined) return id;
+      id = pushPoint(x, y, z, w); pkNaN.set(key, id); return id;
+    }
+    let id = pkFind(x, y, z, w, ax, ay, az); if (id >= 0) return id;
+    id = pushPoint(x, y, z, w); pkInsert(id); return id;
   };
   // exact planes: normal from grid coordinates is exact in doubles (|component| < 2^49)
   const N = new Float64Array(nf0 * 3), KAX = new Uint8Array(nf0);
@@ -2601,7 +2661,19 @@ function mergeShells(mesh, comp, opts) {
   }
   for (let f = 0; f < nf0; f++) { const a = F0[f * 3], b = F0[f * 3 + 1], c = F0[f * 3 + 2]; if (a === b || b === c || a === c) dead0[f] = 1; }
   // exact n_f . (v - a_f) for an original vertex v, and its sign (double first, BigInt when too close to call)
-  const planeBig = (v, f) => { const a = F0[f * 3] * 3; return Bg(N[f * 3]) * Bg(QI[v * 3] - QI[a]) + Bg(N[f * 3 + 1]) * Bg(QI[v * 3 + 1] - QI[a + 1]) + Bg(N[f * 3 + 2]) * Bg(QI[v * 3 + 2] - QI[a + 2]); };
+  const planeBig = (v, f) => {
+    const a = F0[f * 3] * 3;
+    // all three products and their sums are integers below 2^53 (so exact in doubles) when the sum of magnitudes is
+    const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
+    if (Math.abs(p0) + Math.abs(p1) + Math.abs(p2) < 9007199254740992) return Bg(p0 + p1 + p2);
+    return Bg(N[f * 3]) * Bg(QI[v * 3] - QI[a]) + Bg(N[f * 3 + 1]) * Bg(QI[v * 3 + 1] - QI[a + 1]) + Bg(N[f * 3 + 2]) * Bg(QI[v * 3 + 2] - QI[a + 2]);
+  };
+  // the exact plane value as a double when it is exact (see planeBig), else NaN
+  const planeD = (v, f) => {
+    const a = F0[f * 3] * 3;
+    const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
+    return Math.abs(p0) + Math.abs(p1) + Math.abs(p2) < 9007199254740992 ? p0 + p1 + p2 : NaN;
+  };
   const planeSign = (v, f) => {
     const a = F0[f * 3] * 3;
     const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
@@ -2610,13 +2682,13 @@ function mergeShells(mesh, comp, opts) {
     const e = planeBig(v, f); return e > 0n ? 1 : e < 0n ? -1 : 0;
   };
   // the point where original edge (u,w) crosses the plane of face f (u and w strictly on opposite sides, or one on it)
-  const epCache = new Map();
+  const epCache = new IntTripleMap();
   const edgePlane = (u, w, f) => {
     if (u > w) { const t = u; u = w; w = t; }
-    const k = u + ',' + w + ',' + f; let id = epCache.get(k); if (id !== undefined) return id;
+    let id = epCache.get(u, w, f); if (id >= 0) return id;
     const du = planeBig(u, f), dw = planeBig(w, f), W = du - dw;
     id = addExact(PX[w] * du - PX[u] * dw, PY[w] * du - PY[u] * dw, PZ[w] * du - PZ[u] * dw, W);
-    epCache.set(k, id); return id;
+    epCache.set(u, w, f, id); return id;
   };
   // exact 2D orientation of three points in the projection that drops axis k (scaled by positive factors)
   const coordU = (k) => (k + 1) % 3, coordW = (k) => (k + 2) % 3;
@@ -2633,6 +2705,8 @@ function mergeShells(mesh, comp, opts) {
     const M = Math.max(Math.abs(pu), Math.abs(pv), Math.abs(qu), Math.abs(qv), Math.abs(ru), Math.abs(rv), 1);
     const bound = 1e-13 * M * (Math.abs(qu - pu) + Math.abs(qv - pv) + Math.abs(ru - pu) + Math.abs(rv - pv)) + 1e-13 * (Math.abs(a) + Math.abs(b));
     if (val > bound) return 1; if (val < -bound) return -1;
+    // three points with w = 1 and integer coordinates below 2^24: every operation above was exact
+    if (PU[p] & PU[q2] & PU[r] && M <= 16777216) return val > 0 ? 1 : val < 0 ? -1 : 0;
     const e = orientBig(k, p, q2, r); return e > 0n ? 1 : e < 0n ? -1 : 0;
   };
   // p strictly between a and b on the (exactly collinear) segment a-b
@@ -2705,6 +2779,47 @@ function mergeShells(mesh, comp, opts) {
       }
     }
   }
+  // For the pair (f, g) of the loop below: true when f and g share exactly one vertex v, v is f's only vertex on g's
+  // plane, the other two (u, w) lie strictly on opposite sides of it, and the point X where u-w crosses the plane is
+  // strictly outside one of g's two edge lines through v. Then clip(g, v, X) returns null: v is on both lines, so a
+  // crossing of either is at the parameter 0 and leaves an empty interval. orient(a, b, X) is affine in X, and
+  // X = (du w - dw u) / (du - dw) with du, dw the plane values of u and w: its sign is that of
+  // (du orient(a, b, w) - dw orient(a, b, u)) times that of du (du and dw have opposite signs). Exact: the
+  // orientations of original vertices are exact in doubles, the products are decided by a float filter with a wide
+  // margin, and BigInt is used when it cannot decide.
+  const sharedCornerMiss = (fa, sf, g) => {
+    let iv = -1;
+    for (let i = 0; i < 3; i++) if (sf[i] === 0) { if (iv >= 0) return false; iv = i; }
+    if (iv < 0) return false;
+    const v = fa[iv], u = fa[iv === 2 ? 0 : iv + 1], w = fa[iv === 0 ? 2 : iv - 1];
+    if (sf[iv === 2 ? 0 : iv + 1] * sf[iv === 0 ? 2 : iv - 1] >= 0) return false;
+    const h0 = F0[g * 3], h1 = F0[g * 3 + 1], h2 = F0[g * 3 + 2];
+    if (v !== h0 && v !== h1 && v !== h2) return false;
+    if (u === h0 || u === h1 || u === h2 || w === h0 || w === h1 || w === h2) return false;
+    const k = KAX[g], sgn = orientSign(k, h0, h1, h2);
+    if (!sgn) return true;
+    const U = coordU(k), Wd = coordW(k);
+    let du = planeD(u, g), dw = planeD(w, g), bu = null, bw = null;
+    if (du !== du) { bu = planeBig(u, g); du = Number(bu); }
+    if (dw !== dw) { bw = planeBig(w, g); dw = Number(bw); }
+    const sdu = du > 0 ? 1 : -1;
+    for (let e = 0; e < 3; e++) {
+      const a = e === 0 ? h0 : e === 1 ? h1 : h2, b = e === 0 ? h1 : e === 1 ? h2 : h0;
+      if (a !== v && b !== v) continue;
+      const bU = QI[b * 3 + U] - QI[a * 3 + U], bW = QI[b * 3 + Wd] - QI[a * 3 + Wd];
+      const ou = bU * (QI[u * 3 + Wd] - QI[a * 3 + Wd]) - bW * (QI[u * 3 + U] - QI[a * 3 + U]);
+      const ow = bU * (QI[w * 3 + Wd] - QI[a * 3 + Wd]) - bW * (QI[w * 3 + U] - QI[a * 3 + U]);
+      const p1 = du * ow, p2 = dw * ou, val = p1 - p2, bound = 1e-14 * (Math.abs(p1) + Math.abs(p2));
+      let sv;
+      if (val > bound) sv = 1; else if (val < -bound) sv = -1;
+      else {
+        if (bu === null) bu = planeBig(u, g); if (bw === null) bw = planeBig(w, g);
+        const x = bu * Bg(ow) - bw * Bg(ou); sv = x > 0n ? 1 : x < 0n ? -1 : 0;
+      }
+      if (sv * sdu * sgn < 0) return true;
+    }
+    return false;
+  };
   tm.prep = Math.round(now() - T0);
   const selfCross = new Map(); stats.selfCrossingFaces = [];
   forEachOverlappingPair({ nf: nf0, nv: nv0, F: F0, V: VS, dead: dead0 }, (f, g) => {
@@ -2720,6 +2835,10 @@ function mergeShells(mesh, comp, opts) {
     }
     const sg = [planeSign(ga[0], f), planeSign(ga[1], f), planeSign(ga[2], f)];
     if ((sg[0] > 0 && sg[1] > 0 && sg[2] > 0) || (sg[0] < 0 && sg[1] < 0 && sg[2] < 0)) return;
+    // a pair sharing one vertex v, with f's other two vertices on opposite sides of g's plane: the chord is v-X (X on
+    // f's far edge) and the cut is empty when X lies outside g's corner at v (then the clip below returns nothing).
+    // That is decided without making X.
+    if (sharedCornerMiss(fa, sf, g)) return;
     // where f meets g's plane: its vertices on the plane and its edges that cross it
     const ends = [];
     for (let i = 0; i < 3; i++) if (!sf[i]) ends.push(fa[i]);
@@ -2909,7 +3028,9 @@ function mergeShells(mesh, comp, opts) {
   // nothing and pass through no point; the faces of the resulting maximal planar graph are the triangles
   function exactTriangulate(k, ids, cons) {
     const n = ids.length;
-    const o = (i, j, l) => orientSign(k, ids[i], ids[j], ids[l]);
+    // the same orientations are asked many times: each ordered triple is computed once
+    const memo = n <= 160 ? new Int8Array(n * n * n) : null;
+    const o = memo ? (i, j, l) => { const key = (i * n + j) * n + l; let r = memo[key]; if (r === 0) { r = orientSign(k, ids[i], ids[j], ids[l]) + 2; memo[key] = r; } return r - 2; } : (i, j, l) => orientSign(k, ids[i], ids[j], ids[l]);
     const accSet = new Set(), acc = [], adj = [];
     for (let i = 0; i < n; i++) adj.push(new Set());
     const add = (i, j) => { const key = i < j ? i * n + j : j * n + i; if (accSet.has(key)) return; accSet.add(key); acc.push(i, j); adj[i].add(j); adj[j].add(i); };
@@ -2918,7 +3039,7 @@ function mergeShells(mesh, comp, opts) {
       const o1 = o(a, b, c2), o2 = o(a, b, d); if (!(o1 * o2 < 0)) return false;
       const o3 = o(c2, d, a), o4 = o(c2, d, b); return o3 * o4 < 0;
     };
-    const through = (a, b) => { for (let m = 0; m < n; m++) if (m !== a && m !== b && onSegment(k, ids[a], ids[b], ids[m])) return true; return false; };
+    const through = (a, b) => { for (let m = 0; m < n; m++) if (m !== a && m !== b && ids[m] !== ids[a] && ids[m] !== ids[b] && o(a, b, m) === 0 && between(k, ids[a], ids[b], ids[m])) return true; return false; };
     for (const [i, j] of cons) { if (through(i, j)) return null; add(i, j); }
     for (let p = 0; p < acc.length; p += 2) for (let r = p + 2; r < acc.length; r += 2) if (crosses(acc[p], acc[p + 1], acc[r], acc[r + 1])) return null;
     const cand = [];
@@ -3018,7 +3139,7 @@ function mergeShells(mesh, comp, opts) {
       return false;
     };
     // 1 keep, 0 drop, -1 no opinion; 3 and 2: keep and drop, but weak (see below)
-    const verdict = (f) => {
+    const verdict0 = (f) => {
       if (!(area[f] > 0)) return -1;
       if (duplicateOfFlush(f)) return 0;
       faceNormalInto(V, U.F, f, n);
@@ -3045,9 +3166,12 @@ function mergeShells(mesh, comp, opts) {
       // a surface closer than float noise (a wall touching another part's wall at an angle no snap makes exact, faces
       // of two parts lying on each other) is stepped over: the answer is the fused one, not the exact one, and where
       // that changes there is no cut. Such a verdict is weak: see the regions below.
-      if (RC.hit(cx, cy, cz, n[0], n[1], n[2], weldTol, p0) < weldTol || RC.hit(cx, cy, cz, -n[0], -n[1], -n[2], weldTol, p0) < weldTol) return v + 2;
+      if (RC.any(cx, cy, cz, n[0], n[1], n[2], weldTol, p0) || RC.any(cx, cy, cz, -n[0], -n[1], -n[2], weldTol, p0)) return v + 2;
       return v;
     };
+    // a face's verdict depends on nothing that changes during the classification: each is computed once
+    const vmemo = new Int8Array(U.nf).fill(-9);
+    const verdict = (f) => { let v = vmemo[f]; if (v === -9) vmemo[f] = v = verdict0(f); return v; };
     const keep = new Uint8Array(U.nf);
     // a region can only leak where a cut is open (an odd number of cut pieces meet at a vertex) or a face could not
     // be cut; everywhere else a region is bounded by closed cuts and is decided as a whole by area-weighted majority
@@ -3406,8 +3530,14 @@ function edt(src, dims) {
   const [nx, ny, nz] = dims, INF = 1e20, D = new Float32Array(nx * ny * nz);
   for (let i = 0; i < D.length; i++) D[i] = src[i] ? 0 : INF;
   const n = Math.max(nx, ny, nz), f = new Float64Array(n), d = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
-  const pass = (len, get, set) => {
-    for (let q = 0; q < len; q++) f[q] = get(q);
+  const FINF = Math.fround(INF);
+  // one line of len values from D[b], D[b + st], ...; a line with no finite value stays as it is (each result would
+  // be FINF + r * r, and r * r is far below half a float32 step at 1e20, so it rounds back to FINF), and so does a
+  // line of zeros (every point is its own nearest source)
+  const pass = (b, st, len) => {
+    let finite = false, nonzero = false;
+    for (let q = 0, o = b; q < len; q++, o += st) { const x = D[o]; f[q] = x; if (x !== FINF) finite = true; if (x !== 0) nonzero = true; }
+    if (!finite || !nonzero) return;
     let k = 0; v[0] = 0; z[0] = -INF; z[1] = INF;
     for (let q = 1; q < len; q++) {
       let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
@@ -3416,12 +3546,39 @@ function edt(src, dims) {
     }
     k = 0;
     for (let q = 0; q < len; q++) { while (z[k + 1] < q) k++; const r = q - v[k]; d[q] = r * r + f[v[k]]; }
-    for (let q = 0; q < len; q++) set(q, d[q]);
+    for (let q = 0, o = b; q < len; q++, o += st) D[o] = d[q];
   };
-  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) { const b = (i * ny + j) * nz; pass(nz, (q) => D[b + q], (q, x) => { D[b + q] = x; }); }
-  for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) { const b = i * ny * nz + k; pass(ny, (q) => D[b + q * nz], (q, x) => { D[b + q * nz] = x; }); }
-  for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) { const b = j * nz + k; pass(nx, (q) => D[b + q * ny * nz], (q, x) => { D[b + q * ny * nz] = x; }); }
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) pass((i * ny + j) * nz, 1, nz);
+  for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) pass(i * ny * nz + k, nz, ny);
+  for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) pass(j * nz + k, ny * nz, nx);
   return D;
+}
+/* Stable sort of vals[lo..hi) by keys[lo..hi) (both permuted together), ascending. For finite keys this gives exactly
+   the order of a stable comparison sort with the comparator (p, q) => key(p) - key(q). tmpV / tmpK: scratch of the
+   same length. */
+function stableSortByKey(vals, keys, lo, hi, tmpV, tmpK) {
+  const n = hi - lo; if (n < 2) return;
+  const RUN = 16;
+  for (let s = lo; s < hi; s += RUN) {   // insertion sort of short runs (stable: moves past strictly greater keys only)
+    const e = Math.min(s + RUN, hi);
+    for (let i = s + 1; i < e; i++) {
+      const k = keys[i], v = vals[i]; let j = i - 1;
+      while (j >= s && keys[j] > k) { keys[j + 1] = keys[j]; vals[j + 1] = vals[j]; j--; }
+      keys[j + 1] = k; vals[j + 1] = v;
+    }
+  }
+  let srcK = keys, srcV = vals, dstK = tmpK, dstV = tmpV;
+  for (let w = RUN; w < n; w *= 2) {
+    for (let s = lo; s < hi; s += 2 * w) {
+      const m = Math.min(s + w, hi), e = Math.min(s + 2 * w, hi);
+      let i = s, j = m, o = s;
+      while (i < m && j < e) { if (srcK[j] < srcK[i]) { dstK[o] = srcK[j]; dstV[o++] = srcV[j++]; } else { dstK[o] = srcK[i]; dstV[o++] = srcV[i++]; } }
+      while (i < m) { dstK[o] = srcK[i]; dstV[o++] = srcV[i++]; }
+      while (j < e) { dstK[o] = srcK[j]; dstV[o++] = srcV[j++]; }
+    }
+    let t = srcK; srcK = dstK; dstK = t; const tv = srcV; srcV = dstV; dstV = tv;
+  }
+  if (srcK !== keys) { for (let i = lo; i < hi; i++) { keys[i] = srcK[i]; vals[i] = srcV[i]; } }
 }
 /* Ray caster over the faces of a mesh (bounding volume hierarchy, median splits). hit(o, d, tmax, skip, tmin) returns
    the distance (beyond tmin) to the nearest face the ray from o along the unit vector d crosses, ignoring face skip,
@@ -3432,52 +3589,186 @@ function rayCaster(V, F, nf, dead) {
   for (const f of ids) {
     for (let k = 0; k < 3; k++) { const a = V[F[f * 3] * 3 + k], b = V[F[f * 3 + 1] * 3 + k], c = V[F[f * 3 + 2] * 3 + k]; fb[f * 6 + k] = Math.min(a, b, c); fb[f * 6 + 3 + k] = Math.max(a, b, c); cen[f * 3 + k] = (a + b + c) / 3; }
   }
-  const nb = [], nl = [], nr = [];   // node boxes (6 per node), left child or -1-start, right child or count
+  // node boxes (6 per node), left child or -1-start, right child or count; nodes are numbered in preorder
+  let cap = 64, nn = 0, B = new Float64Array(cap * 6), L = new Int32Array(cap), Rr = new Int32Array(cap);
+  const keys = new Float64Array(n), tmpK = new Float64Array(n), tmpV = new Int32Array(n);
   const build = (lo, hi) => {
-    const id = nl.length; nl.push(0); nr.push(0); const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    for (let i = lo; i < hi; i++) { const f = order[i]; for (let k = 0; k < 3; k++) { if (fb[f * 6 + k] < box[k]) box[k] = fb[f * 6 + k]; if (fb[f * 6 + 3 + k] > box[3 + k]) box[3 + k] = fb[f * 6 + 3 + k]; } }
-    nb.push(...box);
-    if (hi - lo <= 4) { nl[id] = -1 - lo; nr[id] = hi - lo; return id; }
-    let ax = 0; const ext = [box[3] - box[0], box[4] - box[1], box[5] - box[2]]; if (ext[1] > ext[ax]) ax = 1; if (ext[2] > ext[ax]) ax = 2;
-    const sub = Array.from(order.subarray(lo, hi)).sort((p, q) => cen[p * 3 + ax] - cen[q * 3 + ax]); order.set(sub, lo);
+    if (nn === cap) { cap *= 2; const b2 = new Float64Array(cap * 6); b2.set(B); B = b2; const l2 = new Int32Array(cap); l2.set(L); L = l2; const r2 = new Int32Array(cap); r2.set(Rr); Rr = r2; }
+    const id = nn++;
+    let b0 = Infinity, b1 = Infinity, b2 = Infinity, b3 = -Infinity, b4 = -Infinity, b5 = -Infinity;
+    for (let i = lo; i < hi; i++) {
+      const o = order[i] * 6;
+      if (fb[o] < b0) b0 = fb[o]; if (fb[o + 3] > b3) b3 = fb[o + 3];
+      if (fb[o + 1] < b1) b1 = fb[o + 1]; if (fb[o + 4] > b4) b4 = fb[o + 4];
+      if (fb[o + 2] < b2) b2 = fb[o + 2]; if (fb[o + 5] > b5) b5 = fb[o + 5];
+    }
+    B[id * 6] = b0; B[id * 6 + 1] = b1; B[id * 6 + 2] = b2; B[id * 6 + 3] = b3; B[id * 6 + 4] = b4; B[id * 6 + 5] = b5;
+    if (hi - lo <= 4) { L[id] = -1 - lo; Rr[id] = hi - lo; return id; }
+    let ax = 0; const e0 = b3 - b0, e1 = b4 - b1, e2 = b5 - b2; let em = e0; if (e1 > em) { em = e1; ax = 1; } if (e2 > em) ax = 2;
+    // stable sort of the faces by centroid along the axis (the same order as a stable comparison sort)
+    for (let i = lo; i < hi; i++) keys[i] = cen[order[i] * 3 + ax];
+    stableSortByKey(order, keys, lo, hi, tmpV, tmpK);
     const mid = (lo + hi) >> 1;
-    const l = build(lo, mid), r = build(mid, hi); nl[id] = l; nr[id] = r; return id;
+    const l = build(lo, mid), r = build(mid, hi); L[id] = l; Rr[id] = r; return id;
   };
   if (n) build(0, n);
-  const B = Float64Array.from(nb), L = Int32Array.from(nl), Rr = Int32Array.from(nr), stack = new Int32Array(128);
-  const hit = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => {
+  const stack = new Int32Array(128);
+  // any(...) is true when hit(...) with the same arguments would return less than tmax (it stops at the first face
+  // found; it does not set face). Both walk the tree in the same order with the same arithmetic.
+  const walk = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any) => {
     const lo = tmin > 0 ? tmin : 0;
-    if (!n) return Infinity;
+    if (!n) return any ? false : Infinity;
     let best = tmax === undefined ? Infinity : tmax, bestF = -1, sp = 0; stack[sp++] = 0;
     const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
+    const xa = ix >= 0 ? 0 : 3, xb = 3 - xa, ya = iy >= 0 ? 1 : 4, yb = 5 - ya, za = iz >= 0 ? 2 : 5, zb = 7 - za;
     while (sp) {
       const nd = stack[--sp], o = nd * 6;
-      let t0 = ((ix >= 0 ? B[o] : B[o + 3]) - ox) * ix, t1 = ((ix >= 0 ? B[o + 3] : B[o]) - ox) * ix;
-      const ty0 = ((iy >= 0 ? B[o + 1] : B[o + 4]) - oy) * iy, ty1 = ((iy >= 0 ? B[o + 4] : B[o + 1]) - oy) * iy;
+      let t0 = (B[o + xa] - ox) * ix, t1 = (B[o + xb] - ox) * ix;
+      const ty0 = (B[o + ya] - oy) * iy, ty1 = (B[o + yb] - oy) * iy;
       if (ty0 > t0) t0 = ty0; if (ty1 < t1) t1 = ty1;
-      const tz0 = ((iz >= 0 ? B[o + 2] : B[o + 5]) - oz) * iz, tz1 = ((iz >= 0 ? B[o + 5] : B[o + 2]) - oz) * iz;
+      const tz0 = (B[o + za] - oz) * iz, tz1 = (B[o + zb] - oz) * iz;
       if (tz0 > t0) t0 = tz0; if (tz1 < t1) t1 = tz1;
       if (!(t0 <= t1) || t1 < 0 || t0 > best) continue;
-      if (L[nd] < 0) {
-        for (let i = -1 - L[nd], e = i + Rr[nd]; i < e; i++) {
+      const ln = L[nd];
+      if (ln < 0) {
+        for (let i = -1 - ln, e = i + Rr[nd]; i < e; i++) {
           const f = order[i]; if (f === skip) continue;
           const a = F[f * 3] * 3, b = F[f * 3 + 1] * 3, c = F[f * 3 + 2] * 3;
-          const e1x = V[b] - V[a], e1y = V[b + 1] - V[a + 1], e1z = V[b + 2] - V[a + 2], e2x = V[c] - V[a], e2y = V[c + 1] - V[a + 1], e2z = V[c + 2] - V[a + 2];
+          const ax = V[a], ay = V[a + 1], az = V[a + 2];
+          const e1x = V[b] - ax, e1y = V[b + 1] - ay, e1z = V[b + 2] - az, e2x = V[c] - ax, e2y = V[c + 1] - ay, e2z = V[c + 2] - az;
           const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x, det = e1x * px + e1y * py + e1z * pz;
           if (det === 0) continue;
-          const inv = 1 / det, sx = ox - V[a], sy = oy - V[a + 1], sz = oz - V[a + 2], u = (sx * px + sy * py + sz * pz) * inv;
+          const inv = 1 / det, sx = ox - ax, sy = oy - ay, sz = oz - az, u = (sx * px + sy * py + sz * pz) * inv;
           if (u < 0 || u > 1) continue;
           const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x, v = (dx * qx + dy * qy + dz * qz) * inv;
           if (v < 0 || u + v > 1) continue;
           const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-          if (t > lo && t < best) { best = t; bestF = f; }
+          if (t > lo && t < best) { if (any) return true; best = t; bestF = f; }
         }
-      } else { stack[sp++] = L[nd]; stack[sp++] = Rr[nd]; }
+      } else { stack[sp++] = ln; stack[sp++] = Rr[nd]; }
     }
+    if (any) return false;
     api_.face = bestF;
     return best;
   };
-  const api_ = { hit, face: -1 };   // face: the face the last hit() found (-1 for none)
+  /* Short rays (the merge asks hundreds of thousands of them) are answered without walking the tree from the top:
+     a uniform grid over the leaf boxes yields every leaf the walk could reach (a leaf the walk visits passes its box
+     test, so its box lies within float noise of the ray segment, far inside the padding below), the faces of those
+     leaves are tested with the walk's arithmetic, and the walk itself is then replayed on just the faces that would
+     be hits: in the walk's visiting order, a face counts only if every box on its path passes the walk's test with
+     the distance found before that box is reached. The answer is the walk's, bit for bit. */
+  let G = null;
+  const short = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any) => {
+    if (G === null) G = gridOfLeaves();
+    if (!G || !(tmax < Infinity)) return walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any);
+    const lo = tmin > 0 ? tmin : 0;
+    const ex = ox + tmax * dx, ey = oy + tmax * dy, ez = oz + tmax * dz;
+    const pad = 1e-9 * (G.scale + Math.max(Math.abs(ox), Math.abs(oy), Math.abs(oz)) + tmax);
+    if (!(pad < Infinity) || !(ex === ex && ey === ey && ez === ez)) return walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any);
+    const i0 = G.cell(Math.min(ox, ex) - pad, 0), i1 = G.cell(Math.max(ox, ex) + pad, 0);
+    const j0 = G.cell(Math.min(oy, ey) - pad, 1), j1 = G.cell(Math.max(oy, ey) + pad, 1);
+    const k0 = G.cell(Math.min(oz, ez) - pad, 2), k1 = G.cell(Math.max(oz, ez) + pad, 2);
+    if ((i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > 64) return walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any);
+    if (++G.mark === 0x7fffffff) { G.stamp.fill(0); G.mark = 1; }
+    const mark = G.mark, stamp = G.stamp, start = G.start, items = G.items, ry = G.res[1], rz = G.res[2];
+    let nc = 0;
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) for (let k = k0; k <= k1; k++) {
+      const c = (i * ry + j) * rz + k;
+      for (let it = start[c], ie = start[c + 1]; it < ie; it++) {
+        const nd = items[it]; if (stamp[nd] === mark) continue; stamp[nd] = mark;
+        for (let ii = -1 - L[nd], e = ii + Rr[nd]; ii < e; ii++) {
+          const f = order[ii]; if (f === skip) continue;
+          const a = F[f * 3] * 3, b = F[f * 3 + 1] * 3, c2 = F[f * 3 + 2] * 3;
+          const ax = V[a], ay = V[a + 1], az = V[a + 2];
+          const e1x = V[b] - ax, e1y = V[b + 1] - ay, e1z = V[b + 2] - az, e2x = V[c2] - ax, e2y = V[c2 + 1] - ay, e2z = V[c2 + 2] - az;
+          const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x, det = e1x * px + e1y * py + e1z * pz;
+          if (det === 0) continue;
+          const inv = 1 / det, sx = ox - ax, sy = oy - ay, sz = oz - az, u = (sx * px + sy * py + sz * pz) * inv;
+          if (u < 0 || u > 1) continue;
+          const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x, v = (dx * qx + dy * qy + dz * qz) * inv;
+          if (v < 0 || u + v > 1) continue;
+          const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+          if (t > lo && t < tmax) {
+            if (nc === G.cr.length) { const r2 = new Int32Array(nc * 2); r2.set(G.cr); G.cr = r2; const t2 = new Float64Array(nc * 2); t2.set(G.ct); G.ct = t2; const f2 = new Int32Array(nc * 2); f2.set(G.cf); G.cf = f2; }
+            // in the walk's visiting order (insertion sort: a handful at most)
+            const r = rank[f]; let m = nc++;
+            while (m > 0 && G.cr[m - 1] > r) { G.cr[m] = G.cr[m - 1]; G.ct[m] = G.ct[m - 1]; G.cf[m] = G.cf[m - 1]; m--; }
+            G.cr[m] = r; G.ct[m] = t; G.cf[m] = f;
+          }
+        }
+      }
+    }
+    // replay: accepted faces in visiting order, each nearer than the one before
+    const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
+    const xa = ix >= 0 ? 0 : 3, xb = 3 - xa, ya = iy >= 0 ? 1 : 4, yb = 5 - ya, za = iz >= 0 ? 2 : 5, zb = 7 - za;
+    let best = tmax, bestF = -1, na = 0;
+    const accR = G.ar, accT = G.at;
+    for (let ci = 0; ci < nc; ci++) {
+      const f = G.cf[ci], t = G.ct[ci];
+      let ok = true;
+      for (let nd = leafOf[f]; nd >= 0 && ok; nd = parent[nd]) {
+        const o = nd * 6;
+        let t0 = (B[o + xa] - ox) * ix, t1 = (B[o + xb] - ox) * ix;
+        const ty0 = (B[o + ya] - oy) * iy, ty1 = (B[o + yb] - oy) * iy;
+        if (ty0 > t0) t0 = ty0; if (ty1 < t1) t1 = ty1;
+        const tz0 = (B[o + za] - oz) * iz, tz1 = (B[o + zb] - oz) * iz;
+        if (tz0 > t0) t0 = tz0; if (tz1 < t1) t1 = tz1;
+        // the distance known when the walk reaches this box: that of the last face accepted before it
+        const fr = firstRank[nd]; let bb = tmax;
+        for (let q = na - 1; q >= 0; q--) if (accR[q] < fr) { bb = accT[q]; break; }
+        if (!(t0 <= t1) || t1 < 0 || t0 > bb) ok = false;
+      }
+      if (!ok || !(t > lo && t < best)) continue;
+      if (any) return true;
+      if (na === accR.length) { const r2 = new Int32Array(na * 2); r2.set(accR); G.ar = r2; const t2 = new Float64Array(na * 2); t2.set(accT); G.at = t2; return short(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any); }
+      accR[na] = G.cr[ci]; accT[na] = t; na++;
+      best = t; bestF = f;
+    }
+    if (any) return false;
+    api_.face = bestF;
+    return best;
+  };
+  // visiting order of the walk (a node, then its right subtree, then its left one), parents, and the grid of leaves
+  let rank = null, firstRank = null, leafOf = null, parent = null;
+  const gridOfLeaves = () => {
+    if (!n) return false;
+    rank = new Int32Array(nf); leafOf = new Int32Array(nf); firstRank = new Int32Array(nn); parent = new Int32Array(nn);
+    parent[0] = -1;
+    const st = new Int32Array(256); let sp = 0, cnt = 0, nleaf = 0; st[sp++] = 0;
+    while (sp) {
+      const nd = st[--sp]; firstRank[nd] = cnt;
+      if (L[nd] < 0) { nleaf++; for (let i = -1 - L[nd], e = i + Rr[nd]; i < e; i++) { rank[order[i]] = cnt++; leafOf[order[i]] = nd; } }
+      else { parent[L[nd]] = nd; parent[Rr[nd]] = nd; st[sp++] = L[nd]; st[sp++] = Rr[nd]; }
+    }
+    const mn = [B[0], B[1], B[2]], ext = [B[3] - B[0], B[4] - B[1], B[5] - B[2]];
+    const scale = Math.max(Math.abs(B[0]), Math.abs(B[1]), Math.abs(B[2]), Math.abs(B[3]), Math.abs(B[4]), Math.abs(B[5]));
+    if (!(scale < Infinity)) return false;
+    for (let k = 0; k < 3; k++) if (!(ext[k] > 0)) ext[k] = Math.max(1e-30, scale * 1e-12);
+    const target = Math.min(8 * nleaf, 1 << 22), base = Math.cbrt(target / (ext[0] * ext[1] * ext[2]));
+    const res = [0, 1, 2].map((k) => Math.max(1, Math.min(256, Math.ceil(ext[k] * base) || 1)));
+    const hs = [ext[0] / res[0], ext[1] / res[1], ext[2] / res[2]];
+    const cell = (x, k) => { const c = Math.floor((x - mn[k]) / hs[k]); return c < 0 ? 0 : c >= res[k] ? res[k] - 1 : c; };
+    const ncell = res[0] * res[1] * res[2], start = new Int32Array(ncell + 1);
+    let total = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      const items = pass ? new Int32Array(total) : null, fill = pass ? start.slice(0, ncell) : null;
+      for (let nd = 0; nd < nn; nd++) {
+        if (L[nd] >= 0) continue;
+        const o = nd * 6, i0 = cell(B[o], 0), i1 = cell(B[o + 3], 0), j0 = cell(B[o + 1], 1), j1 = cell(B[o + 4], 1), k0 = cell(B[o + 2], 2), k1 = cell(B[o + 5], 2);
+        if (!pass) { total += (i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1); if (total > 6e7) return false; }
+        for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) for (let k = k0; k <= k1; k++) {
+          const c = (i * res[1] + j) * res[2] + k;
+          if (pass) items[fill[c]++] = nd; else start[c + 1]++;
+        }
+      }
+      if (!pass) for (let c = 0; c < ncell; c++) start[c + 1] += start[c];
+      else return { cell, res, start, items, scale, stamp: new Int32Array(nn), mark: 0, cr: new Int32Array(16), ct: new Float64Array(16), cf: new Int32Array(16), ar: new Int32Array(16), at: new Float64Array(16) };
+    }
+    return false;
+  };
+  const hit = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => short(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, false);
+  const any = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => short(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, true);
+  const api_ = { hit, any, face: -1 };   // face: the face the last hit() found (-1 for none)
   return api_;
 }
 // rotation by angle a (radians) about axis n, row-major 3x3
@@ -3504,11 +3795,19 @@ function hollowFill(mesh, radius, voxel, variant) {
   // ball centres: empty voxels at least R away from the solid, connected to the grid border
   const D = edt(solid, dims), R2 = R * R;
   const reach = new Uint8Array(N), queue = new Int32Array(N); let qn = 0;
-  const push = (v) => { if (!reach[v] && D[v] >= R2) { reach[v] = 1; queue[qn++] = v; } };
-  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) push((i * ny + j) * nz + k);
+  const sxy = ny * nz;
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) {
+    const v = (i * ny + j) * nz + k; if (!reach[v] && D[v] >= R2) { reach[v] = 1; queue[qn++] = v; }
+  }
   for (let qi = 0; qi < qn; qi++) {
-    const v = queue[qi], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-    if (i > 0) push(v - ny * nz); if (i < nx - 1) push(v + ny * nz); if (j > 0) push(v - nz); if (j < ny - 1) push(v + nz); if (k > 0) push(v - 1); if (k < nz - 1) push(v + 1);
+    const v = queue[qi], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0;
+    let u;
+    if (i > 0) { u = v - sxy; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (i < nx - 1) { u = v + sxy; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (j > 0) { u = v - nz; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (j < ny - 1) { u = v + nz; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (k > 0) { u = v - 1; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (k < nz - 1) { u = v + 1; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
   }
   // space the ball reaches: within R of a reachable centre
   const Dc = edt(reach, dims);
@@ -3521,10 +3820,14 @@ function hollowFill(mesh, radius, voxel, variant) {
     if (!fill[s] || comp[s] >= 0) continue;
     let head = 0, tail = 0; queue[tail++] = s; comp[s] = nc;
     while (head < tail) {
-      const v = queue[head++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-      for (const u of [i > 0 ? v - ny * nz : -1, i < nx - 1 ? v + ny * nz : -1, j > 0 ? v - nz : -1, j < ny - 1 ? v + nz : -1, k > 0 ? v - 1 : -1, k < nz - 1 ? v + 1 : -1]) {
-        if (u >= 0 && fill[u] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
-      }
+      const v = queue[head++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0;
+      let u;
+      if (i > 0 && fill[u = v - sxy] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (i < nx - 1 && fill[u = v + sxy] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (j > 0 && fill[u = v - nz] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (j < ny - 1 && fill[u = v + nz] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (k > 0 && fill[u = v - 1] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (k < nz - 1 && fill[u = v + 1] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
     }
     sizes.push(tail); nc++;
   }
@@ -3538,10 +3841,14 @@ function hollowFill(mesh, radius, voxel, variant) {
     if ((i > 0 && open(v - ny * nz)) || (i < nx - 1 && open(v + ny * nz)) || (j > 0 && open(v - nz)) || (j < ny - 1 && open(v + nz)) || (k > 0 && open(v - 1)) || (k < nz - 1 && open(v + 1))) { dist[v] = 0; queue[qt++] = v; }
   }
   while (qh < qt) {
-    const v = queue[qh++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0, d = dist[v] + 1;
-    for (const u of [i > 0 ? v - ny * nz : -1, i < nx - 1 ? v + ny * nz : -1, j > 0 ? v - nz : -1, j < ny - 1 ? v + nz : -1, k > 0 ? v - 1 : -1, k < nz - 1 ? v + 1 : -1]) {
-      if (u >= 0 && fill[u] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
-    }
+    const v = queue[qh++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0, d = dist[v] + 1;
+    let u;
+    if (i > 0 && fill[u = v - sxy] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (i < nx - 1 && fill[u = v + sxy] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (j > 0 && fill[u = v - nz] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (j < ny - 1 && fill[u = v + nz] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (k > 0 && fill[u = v - 1] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (k < nz - 1 && fill[u = v + 1] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
   }
   const depth = new Int32Array(nc).fill(-1);             // -1: no opening at this voxel size
   for (let v = 0; v < N; v++) if (fill[v] && dist[v] > depth[comp[v]]) depth[comp[v]] = dist[v];
@@ -3556,18 +3863,30 @@ function hollowFill(mesh, radius, voxel, variant) {
   // touching face, and hairline gaps next to the hollow are covered too.
   const inside = new Uint8Array(N);
   for (let v = 0; v < N; v++) if (fill[v] && keep[comp[v]]) inside[v] = 1;
+  // each layer adds the solid voxels among the 26 neighbours of the grown ones: a 3x3x3 dilation, done one axis at a
+  // time (the same set)
   let grown = inside;
-  for (let layer = 0; layer < 2; layer++) {
-    const next = grown.slice();
-    for (let v = 0; v < N; v++) {
-      if (!grown[v]) continue;
-      const k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) for (let dk = -1; dk <= 1; dk++) {
-        const a2 = i + di, b2 = j + dj, c2 = k + dk; if (a2 < 0 || b2 < 0 || c2 < 0 || a2 >= nx || b2 >= ny || c2 >= nz) continue;
-        const u = (a2 * ny + b2) * nz + c2; if (solid[u]) next[u] = 1;
+  {
+    const da = new Uint8Array(N), db = new Uint8Array(N);
+    for (let layer = 0; layer < 2; layer++) {
+      for (let r = 0; r < nx * ny; r++) {   // along k: grown -> da
+        const b = r * nz;
+        for (let k = 0; k < nz; k++) da[b + k] = grown[b + k] | (k > 0 ? grown[b + k - 1] : 0) | (k < nz - 1 ? grown[b + k + 1] : 0);
       }
+      for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {   // along j: da -> db
+        const b = (i * ny + j) * nz;
+        for (let k = 0; k < nz; k++) db[b + k] = da[b + k] | (j > 0 ? da[b + k - nz] : 0) | (j < ny - 1 ? da[b + k + nz] : 0);
+      }
+      const next = new Uint8Array(N);
+      for (let i = 0; i < nx; i++) {   // along i: db -> da, then the new layer
+        const b0 = i * sxy;
+        for (let t = 0; t < sxy; t++) {
+          const v = b0 + t, d = db[v] | (i > 0 ? db[v - sxy] : 0) | (i < nx - 1 ? db[v + sxy] : 0);
+          next[v] = grown[v] || (d && solid[v]) ? 1 : 0;
+        }
+      }
+      grown = next;
     }
-    grown = next;
   }
   // the boundary of the voxels, made a 2-manifold first: no two voxels may touch only along an edge or at a
   // corner (inside or outside), so every edge of the surface has two faces and every vertex one fan
@@ -3577,26 +3896,55 @@ function hollowFill(mesh, radius, voxel, variant) {
     blockBad[mask] = parts(1) > 1 || parts(0) > 1 ? 1 : 0;
   }
   const sx = ny * nz, sy = nz;
-  for (let round = 0; round < 50; round++) {
-    let changed = 0;
-    for (let i = 0; i < nx - 1; i++) for (let j = 0; j < ny - 1; j++) for (let k = 0; k < nz - 1; k++) {
-      const v = (i * ny + j) * nz + k;
-      let mask = 0; for (let t = 0; t < 8; t++) if (grown[v + (t & 1 ? sx : 0) + (t & 2 ? sy : 0) + (t & 4 ? 1 : 0)]) mask |= 1 << t;
-      if (!blockBad[mask]) continue;
-      for (let t = 0; t < 8; t++) grown[v + (t & 1 ? sx : 0) + (t & 2 ? sy : 0) + (t & 4 ? 1 : 0)] = 1;
-      changed++;
+  // The blocks are scanned in order and fixed in place. A row of blocks (fixed i, j) is scanned again only when one
+  // of its voxels was set since its last scan began: otherwise every block of it has the mask it had then, and none
+  // was bad (a bad block sets its voxels). Each scanned row reads the 2 x 2 columns at k and at k + 1; the k + 1 half
+  // of one block is the k half of the next unless the block was set.
+  {
+    const rows = (nx - 1) * (ny - 1);
+    let need = new Uint8Array(Math.max(1, rows)).fill(1), needNext = new Uint8Array(Math.max(1, rows));
+    const touch = (i, j) => {   // the voxels of block row (i, j) were set: rows (i-1..i+1, j-1..j+1) may change
+      for (let a = Math.max(0, i - 1); a <= Math.min(nx - 2, i + 1); a++) for (let b = Math.max(0, j - 1); b <= Math.min(ny - 2, j + 1); b++) {
+        if (a < i || (a === i && b <= j)) needNext[a * (ny - 1) + b] = 1; else need[a * (ny - 1) + b] = 1;
+      }
+    };
+    for (let round = 0; round < 50; round++) {
+      let changed = 0;
+      for (let i = 0; i < nx - 1; i++) for (let j = 0; j < ny - 1; j++) {
+        if (!need[i * (ny - 1) + j]) continue;
+        const v0 = (i * ny + j) * nz;
+        let set = false;
+        let low = (grown[v0] ? 1 : 0) | (grown[v0 + sx] ? 2 : 0) | (grown[v0 + sy] ? 4 : 0) | (grown[v0 + sx + sy] ? 8 : 0);
+        for (let k = 0; k < nz - 1; k++) {
+          const v = v0 + k + 1;
+          const high = (grown[v] ? 1 : 0) | (grown[v + sx] ? 2 : 0) | (grown[v + sy] ? 4 : 0) | (grown[v + sx + sy] ? 8 : 0);
+          if (!blockBad[low | (high << 4)]) { low = high; continue; }
+          const w = v - 1;
+          grown[w] = 1; grown[w + sx] = 1; grown[w + sy] = 1; grown[w + sx + sy] = 1; grown[v] = 1; grown[v + sx] = 1; grown[v + sy] = 1; grown[v + sx + sy] = 1;
+          changed++; set = true; low = 15;
+        }
+        if (set) touch(i, j);
+      }
+      if (!changed) break;
+      const t = need; need = needNext; needNext = t; needNext.fill(0);
     }
-    if (!changed) break;
   }
   // close pockets the voxels enclose (after the fix no pocket touches the outside at an edge or corner), so the
   // filling has no cavities
   {
     const outside = new Uint8Array(N); let qh2 = 0, qt2 = 0;
-    const seedOut = (v) => { if (!grown[v] && !outside[v]) { outside[v] = 1; queue[qt2++] = v; } };
-    for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) seedOut((i * ny + j) * nz + k);
+    for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) {
+      const v = (i * ny + j) * nz + k; if (!grown[v] && !outside[v]) { outside[v] = 1; queue[qt2++] = v; }
+    }
     while (qh2 < qt2) {
-      const v = queue[qh2++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-      if (i > 0) seedOut(v - ny * nz); if (i < nx - 1) seedOut(v + ny * nz); if (j > 0) seedOut(v - nz); if (j < ny - 1) seedOut(v + nz); if (k > 0) seedOut(v - 1); if (k < nz - 1) seedOut(v + 1);
+      const v = queue[qh2++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0;
+      let u;
+      if (i > 0 && !grown[u = v - sxy] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (i < nx - 1 && !grown[u = v + sxy] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (j > 0 && !grown[u = v - nz] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (j < ny - 1 && !grown[u = v + nz] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (k > 0 && !grown[u = v - 1] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (k < nz - 1 && !grown[u = v + 1] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
     }
     for (let v = 0; v < N; v++) if (!outside[v]) grown[v] = 1;
   }

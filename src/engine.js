@@ -3050,7 +3050,7 @@ function mergeShells(mesh, comp, opts) {
       return false;
     };
     // 1 keep, 0 drop, -1 no opinion; 3 and 2: keep and drop, but weak (see below)
-    const verdict = (f) => {
+    const verdict0 = (f) => {
       if (!(area[f] > 0)) return -1;
       if (duplicateOfFlush(f)) return 0;
       faceNormalInto(V, U.F, f, n);
@@ -3077,9 +3077,12 @@ function mergeShells(mesh, comp, opts) {
       // a surface closer than float noise (a wall touching another part's wall at an angle no snap makes exact, faces
       // of two parts lying on each other) is stepped over: the answer is the fused one, not the exact one, and where
       // that changes there is no cut. Such a verdict is weak: see the regions below.
-      if (RC.hit(cx, cy, cz, n[0], n[1], n[2], weldTol, p0) < weldTol || RC.hit(cx, cy, cz, -n[0], -n[1], -n[2], weldTol, p0) < weldTol) return v + 2;
+      if (RC.any(cx, cy, cz, n[0], n[1], n[2], weldTol, p0) || RC.any(cx, cy, cz, -n[0], -n[1], -n[2], weldTol, p0)) return v + 2;
       return v;
     };
+    // a face's verdict depends on nothing that changes during the classification: each is computed once
+    const vmemo = new Int8Array(U.nf).fill(-9);
+    const verdict = (f) => { let v = vmemo[f]; if (v === -9) vmemo[f] = v = verdict0(f); return v; };
     const keep = new Uint8Array(U.nf);
     // a region can only leak where a cut is open (an odd number of cut pieces meet at a vertex) or a face could not
     // be cut; everywhere else a region is bounded by closed cuts and is decided as a whole by area-weighted majority
@@ -3455,6 +3458,33 @@ function edt(src, dims) {
   for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) { const b = j * nz + k; pass(nx, (q) => D[b + q * ny * nz], (q, x) => { D[b + q * ny * nz] = x; }); }
   return D;
 }
+/* Stable sort of vals[lo..hi) by keys[lo..hi) (both permuted together), ascending. For finite keys this gives exactly
+   the order of a stable comparison sort with the comparator (p, q) => key(p) - key(q). tmpV / tmpK: scratch of the
+   same length. */
+function stableSortByKey(vals, keys, lo, hi, tmpV, tmpK) {
+  const n = hi - lo; if (n < 2) return;
+  const RUN = 16;
+  for (let s = lo; s < hi; s += RUN) {   // insertion sort of short runs (stable: moves past strictly greater keys only)
+    const e = Math.min(s + RUN, hi);
+    for (let i = s + 1; i < e; i++) {
+      const k = keys[i], v = vals[i]; let j = i - 1;
+      while (j >= s && keys[j] > k) { keys[j + 1] = keys[j]; vals[j + 1] = vals[j]; j--; }
+      keys[j + 1] = k; vals[j + 1] = v;
+    }
+  }
+  let srcK = keys, srcV = vals, dstK = tmpK, dstV = tmpV;
+  for (let w = RUN; w < n; w *= 2) {
+    for (let s = lo; s < hi; s += 2 * w) {
+      const m = Math.min(s + w, hi), e = Math.min(s + 2 * w, hi);
+      let i = s, j = m, o = s;
+      while (i < m && j < e) { if (srcK[j] < srcK[i]) { dstK[o] = srcK[j]; dstV[o++] = srcV[j++]; } else { dstK[o] = srcK[i]; dstV[o++] = srcV[i++]; } }
+      while (i < m) { dstK[o] = srcK[i]; dstV[o++] = srcV[i++]; }
+      while (j < e) { dstK[o] = srcK[j]; dstV[o++] = srcV[j++]; }
+    }
+    let t = srcK; srcK = dstK; dstK = t; const tv = srcV; srcV = dstV; dstV = tv;
+  }
+  if (srcK !== keys) { for (let i = lo; i < hi; i++) { keys[i] = srcK[i]; vals[i] = srcV[i]; } }
+}
 /* Ray caster over the faces of a mesh (bounding volume hierarchy, median splits). hit(o, d, tmax, skip, tmin) returns
    the distance (beyond tmin) to the nearest face the ray from o along the unit vector d crosses, ignoring face skip,
    or tmax / Infinity when there is none. */
@@ -3464,52 +3494,71 @@ function rayCaster(V, F, nf, dead) {
   for (const f of ids) {
     for (let k = 0; k < 3; k++) { const a = V[F[f * 3] * 3 + k], b = V[F[f * 3 + 1] * 3 + k], c = V[F[f * 3 + 2] * 3 + k]; fb[f * 6 + k] = Math.min(a, b, c); fb[f * 6 + 3 + k] = Math.max(a, b, c); cen[f * 3 + k] = (a + b + c) / 3; }
   }
-  const nb = [], nl = [], nr = [];   // node boxes (6 per node), left child or -1-start, right child or count
+  // node boxes (6 per node), left child or -1-start, right child or count; nodes are numbered in preorder
+  let cap = 64, nn = 0, B = new Float64Array(cap * 6), L = new Int32Array(cap), Rr = new Int32Array(cap);
+  const keys = new Float64Array(n), tmpK = new Float64Array(n), tmpV = new Int32Array(n);
   const build = (lo, hi) => {
-    const id = nl.length; nl.push(0); nr.push(0); const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-    for (let i = lo; i < hi; i++) { const f = order[i]; for (let k = 0; k < 3; k++) { if (fb[f * 6 + k] < box[k]) box[k] = fb[f * 6 + k]; if (fb[f * 6 + 3 + k] > box[3 + k]) box[3 + k] = fb[f * 6 + 3 + k]; } }
-    nb.push(...box);
-    if (hi - lo <= 4) { nl[id] = -1 - lo; nr[id] = hi - lo; return id; }
-    let ax = 0; const ext = [box[3] - box[0], box[4] - box[1], box[5] - box[2]]; if (ext[1] > ext[ax]) ax = 1; if (ext[2] > ext[ax]) ax = 2;
-    const sub = Array.from(order.subarray(lo, hi)).sort((p, q) => cen[p * 3 + ax] - cen[q * 3 + ax]); order.set(sub, lo);
+    if (nn === cap) { cap *= 2; const b2 = new Float64Array(cap * 6); b2.set(B); B = b2; const l2 = new Int32Array(cap); l2.set(L); L = l2; const r2 = new Int32Array(cap); r2.set(Rr); Rr = r2; }
+    const id = nn++;
+    let b0 = Infinity, b1 = Infinity, b2 = Infinity, b3 = -Infinity, b4 = -Infinity, b5 = -Infinity;
+    for (let i = lo; i < hi; i++) {
+      const o = order[i] * 6;
+      if (fb[o] < b0) b0 = fb[o]; if (fb[o + 3] > b3) b3 = fb[o + 3];
+      if (fb[o + 1] < b1) b1 = fb[o + 1]; if (fb[o + 4] > b4) b4 = fb[o + 4];
+      if (fb[o + 2] < b2) b2 = fb[o + 2]; if (fb[o + 5] > b5) b5 = fb[o + 5];
+    }
+    B[id * 6] = b0; B[id * 6 + 1] = b1; B[id * 6 + 2] = b2; B[id * 6 + 3] = b3; B[id * 6 + 4] = b4; B[id * 6 + 5] = b5;
+    if (hi - lo <= 4) { L[id] = -1 - lo; Rr[id] = hi - lo; return id; }
+    let ax = 0; const e0 = b3 - b0, e1 = b4 - b1, e2 = b5 - b2; let em = e0; if (e1 > em) { em = e1; ax = 1; } if (e2 > em) ax = 2;
+    // stable sort of the faces by centroid along the axis (the same order as a stable comparison sort)
+    for (let i = lo; i < hi; i++) keys[i] = cen[order[i] * 3 + ax];
+    stableSortByKey(order, keys, lo, hi, tmpV, tmpK);
     const mid = (lo + hi) >> 1;
-    const l = build(lo, mid), r = build(mid, hi); nl[id] = l; nr[id] = r; return id;
+    const l = build(lo, mid), r = build(mid, hi); L[id] = l; Rr[id] = r; return id;
   };
   if (n) build(0, n);
-  const B = Float64Array.from(nb), L = Int32Array.from(nl), Rr = Int32Array.from(nr), stack = new Int32Array(128);
-  const hit = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => {
+  const stack = new Int32Array(128);
+  // any(...) is true when hit(...) with the same arguments would return less than tmax (it stops at the first face
+  // found; it does not set face). Both walk the tree in the same order with the same arithmetic.
+  const walk = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any) => {
     const lo = tmin > 0 ? tmin : 0;
-    if (!n) return Infinity;
+    if (!n) return any ? false : Infinity;
     let best = tmax === undefined ? Infinity : tmax, bestF = -1, sp = 0; stack[sp++] = 0;
     const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
+    const xa = ix >= 0 ? 0 : 3, xb = 3 - xa, ya = iy >= 0 ? 1 : 4, yb = 5 - ya, za = iz >= 0 ? 2 : 5, zb = 7 - za;
     while (sp) {
       const nd = stack[--sp], o = nd * 6;
-      let t0 = ((ix >= 0 ? B[o] : B[o + 3]) - ox) * ix, t1 = ((ix >= 0 ? B[o + 3] : B[o]) - ox) * ix;
-      const ty0 = ((iy >= 0 ? B[o + 1] : B[o + 4]) - oy) * iy, ty1 = ((iy >= 0 ? B[o + 4] : B[o + 1]) - oy) * iy;
+      let t0 = (B[o + xa] - ox) * ix, t1 = (B[o + xb] - ox) * ix;
+      const ty0 = (B[o + ya] - oy) * iy, ty1 = (B[o + yb] - oy) * iy;
       if (ty0 > t0) t0 = ty0; if (ty1 < t1) t1 = ty1;
-      const tz0 = ((iz >= 0 ? B[o + 2] : B[o + 5]) - oz) * iz, tz1 = ((iz >= 0 ? B[o + 5] : B[o + 2]) - oz) * iz;
+      const tz0 = (B[o + za] - oz) * iz, tz1 = (B[o + zb] - oz) * iz;
       if (tz0 > t0) t0 = tz0; if (tz1 < t1) t1 = tz1;
       if (!(t0 <= t1) || t1 < 0 || t0 > best) continue;
-      if (L[nd] < 0) {
-        for (let i = -1 - L[nd], e = i + Rr[nd]; i < e; i++) {
+      const ln = L[nd];
+      if (ln < 0) {
+        for (let i = -1 - ln, e = i + Rr[nd]; i < e; i++) {
           const f = order[i]; if (f === skip) continue;
           const a = F[f * 3] * 3, b = F[f * 3 + 1] * 3, c = F[f * 3 + 2] * 3;
-          const e1x = V[b] - V[a], e1y = V[b + 1] - V[a + 1], e1z = V[b + 2] - V[a + 2], e2x = V[c] - V[a], e2y = V[c + 1] - V[a + 1], e2z = V[c + 2] - V[a + 2];
+          const ax = V[a], ay = V[a + 1], az = V[a + 2];
+          const e1x = V[b] - ax, e1y = V[b + 1] - ay, e1z = V[b + 2] - az, e2x = V[c] - ax, e2y = V[c + 1] - ay, e2z = V[c + 2] - az;
           const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x, det = e1x * px + e1y * py + e1z * pz;
           if (det === 0) continue;
-          const inv = 1 / det, sx = ox - V[a], sy = oy - V[a + 1], sz = oz - V[a + 2], u = (sx * px + sy * py + sz * pz) * inv;
+          const inv = 1 / det, sx = ox - ax, sy = oy - ay, sz = oz - az, u = (sx * px + sy * py + sz * pz) * inv;
           if (u < 0 || u > 1) continue;
           const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x, v = (dx * qx + dy * qy + dz * qz) * inv;
           if (v < 0 || u + v > 1) continue;
           const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-          if (t > lo && t < best) { best = t; bestF = f; }
+          if (t > lo && t < best) { if (any) return true; best = t; bestF = f; }
         }
-      } else { stack[sp++] = L[nd]; stack[sp++] = Rr[nd]; }
+      } else { stack[sp++] = ln; stack[sp++] = Rr[nd]; }
     }
+    if (any) return false;
     api_.face = bestF;
     return best;
   };
-  const api_ = { hit, face: -1 };   // face: the face the last hit() found (-1 for none)
+  const hit = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, false);
+  const any = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, true);
+  const api_ = { hit, any, face: -1 };   // face: the face the last hit() found (-1 for none)
   return api_;
 }
 // rotation by angle a (radians) about axis n, row-major 3x3

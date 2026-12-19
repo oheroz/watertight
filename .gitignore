@@ -4,3 +4,6 @@ tests/corpus.json
 .claude/
 tests/out/
 __pycache__/
+tests/bench/data/
+tests/bench/fuzz/
+tests/bench/results/

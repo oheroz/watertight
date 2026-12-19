@@ -3556,8 +3556,123 @@ function rayCaster(V, F, nf, dead) {
     api_.face = bestF;
     return best;
   };
-  const hit = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, false);
-  const any = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, true);
+  /* Short rays (the merge asks hundreds of thousands of them) are answered without walking the tree from the top:
+     a uniform grid over the leaf boxes yields every leaf the walk could reach (a leaf the walk visits passes its box
+     test, so its box lies within float noise of the ray segment, far inside the padding below), the faces of those
+     leaves are tested with the walk's arithmetic, and the walk itself is then replayed on just the faces that would
+     be hits: in the walk's visiting order, a face counts only if every box on its path passes the walk's test with
+     the distance found before that box is reached. The answer is the walk's, bit for bit. */
+  let G = null;
+  const short = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any) => {
+    if (G === null) G = gridOfLeaves();
+    if (!G || !(tmax < Infinity)) return walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any);
+    const lo = tmin > 0 ? tmin : 0;
+    const ex = ox + tmax * dx, ey = oy + tmax * dy, ez = oz + tmax * dz;
+    const pad = 1e-9 * (G.scale + Math.max(Math.abs(ox), Math.abs(oy), Math.abs(oz)) + tmax);
+    if (!(pad < Infinity) || !(ex === ex && ey === ey && ez === ez)) return walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any);
+    const i0 = G.cell(Math.min(ox, ex) - pad, 0), i1 = G.cell(Math.max(ox, ex) + pad, 0);
+    const j0 = G.cell(Math.min(oy, ey) - pad, 1), j1 = G.cell(Math.max(oy, ey) + pad, 1);
+    const k0 = G.cell(Math.min(oz, ez) - pad, 2), k1 = G.cell(Math.max(oz, ez) + pad, 2);
+    if ((i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1) > 64) return walk(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any);
+    if (++G.mark === 0x7fffffff) { G.stamp.fill(0); G.mark = 1; }
+    const mark = G.mark, stamp = G.stamp, start = G.start, items = G.items, ry = G.res[1], rz = G.res[2];
+    let nc = 0;
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) for (let k = k0; k <= k1; k++) {
+      const c = (i * ry + j) * rz + k;
+      for (let it = start[c], ie = start[c + 1]; it < ie; it++) {
+        const nd = items[it]; if (stamp[nd] === mark) continue; stamp[nd] = mark;
+        for (let ii = -1 - L[nd], e = ii + Rr[nd]; ii < e; ii++) {
+          const f = order[ii]; if (f === skip) continue;
+          const a = F[f * 3] * 3, b = F[f * 3 + 1] * 3, c2 = F[f * 3 + 2] * 3;
+          const ax = V[a], ay = V[a + 1], az = V[a + 2];
+          const e1x = V[b] - ax, e1y = V[b + 1] - ay, e1z = V[b + 2] - az, e2x = V[c2] - ax, e2y = V[c2 + 1] - ay, e2z = V[c2 + 2] - az;
+          const px = dy * e2z - dz * e2y, py = dz * e2x - dx * e2z, pz = dx * e2y - dy * e2x, det = e1x * px + e1y * py + e1z * pz;
+          if (det === 0) continue;
+          const inv = 1 / det, sx = ox - ax, sy = oy - ay, sz = oz - az, u = (sx * px + sy * py + sz * pz) * inv;
+          if (u < 0 || u > 1) continue;
+          const qx = sy * e1z - sz * e1y, qy = sz * e1x - sx * e1z, qz = sx * e1y - sy * e1x, v = (dx * qx + dy * qy + dz * qz) * inv;
+          if (v < 0 || u + v > 1) continue;
+          const t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+          if (t > lo && t < tmax) {
+            if (nc === G.cr.length) { const r2 = new Int32Array(nc * 2); r2.set(G.cr); G.cr = r2; const t2 = new Float64Array(nc * 2); t2.set(G.ct); G.ct = t2; const f2 = new Int32Array(nc * 2); f2.set(G.cf); G.cf = f2; }
+            // in the walk's visiting order (insertion sort: a handful at most)
+            const r = rank[f]; let m = nc++;
+            while (m > 0 && G.cr[m - 1] > r) { G.cr[m] = G.cr[m - 1]; G.ct[m] = G.ct[m - 1]; G.cf[m] = G.cf[m - 1]; m--; }
+            G.cr[m] = r; G.ct[m] = t; G.cf[m] = f;
+          }
+        }
+      }
+    }
+    // replay: accepted faces in visiting order, each nearer than the one before
+    const ix = 1 / dx, iy = 1 / dy, iz = 1 / dz;
+    const xa = ix >= 0 ? 0 : 3, xb = 3 - xa, ya = iy >= 0 ? 1 : 4, yb = 5 - ya, za = iz >= 0 ? 2 : 5, zb = 7 - za;
+    let best = tmax, bestF = -1, na = 0;
+    const accR = G.ar, accT = G.at;
+    for (let ci = 0; ci < nc; ci++) {
+      const f = G.cf[ci], t = G.ct[ci];
+      let ok = true;
+      for (let nd = leafOf[f]; nd >= 0 && ok; nd = parent[nd]) {
+        const o = nd * 6;
+        let t0 = (B[o + xa] - ox) * ix, t1 = (B[o + xb] - ox) * ix;
+        const ty0 = (B[o + ya] - oy) * iy, ty1 = (B[o + yb] - oy) * iy;
+        if (ty0 > t0) t0 = ty0; if (ty1 < t1) t1 = ty1;
+        const tz0 = (B[o + za] - oz) * iz, tz1 = (B[o + zb] - oz) * iz;
+        if (tz0 > t0) t0 = tz0; if (tz1 < t1) t1 = tz1;
+        // the distance known when the walk reaches this box: that of the last face accepted before it
+        const fr = firstRank[nd]; let bb = tmax;
+        for (let q = na - 1; q >= 0; q--) if (accR[q] < fr) { bb = accT[q]; break; }
+        if (!(t0 <= t1) || t1 < 0 || t0 > bb) ok = false;
+      }
+      if (!ok || !(t > lo && t < best)) continue;
+      if (any) return true;
+      if (na === accR.length) { const r2 = new Int32Array(na * 2); r2.set(accR); G.ar = r2; const t2 = new Float64Array(na * 2); t2.set(accT); G.at = t2; return short(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, any); }
+      accR[na] = G.cr[ci]; accT[na] = t; na++;
+      best = t; bestF = f;
+    }
+    if (any) return false;
+    api_.face = bestF;
+    return best;
+  };
+  // visiting order of the walk (a node, then its right subtree, then its left one), parents, and the grid of leaves
+  let rank = null, firstRank = null, leafOf = null, parent = null;
+  const gridOfLeaves = () => {
+    if (!n) return false;
+    rank = new Int32Array(nf); leafOf = new Int32Array(nf); firstRank = new Int32Array(nn); parent = new Int32Array(nn);
+    parent[0] = -1;
+    const st = new Int32Array(256); let sp = 0, cnt = 0, nleaf = 0; st[sp++] = 0;
+    while (sp) {
+      const nd = st[--sp]; firstRank[nd] = cnt;
+      if (L[nd] < 0) { nleaf++; for (let i = -1 - L[nd], e = i + Rr[nd]; i < e; i++) { rank[order[i]] = cnt++; leafOf[order[i]] = nd; } }
+      else { parent[L[nd]] = nd; parent[Rr[nd]] = nd; st[sp++] = L[nd]; st[sp++] = Rr[nd]; }
+    }
+    const mn = [B[0], B[1], B[2]], ext = [B[3] - B[0], B[4] - B[1], B[5] - B[2]];
+    const scale = Math.max(Math.abs(B[0]), Math.abs(B[1]), Math.abs(B[2]), Math.abs(B[3]), Math.abs(B[4]), Math.abs(B[5]));
+    if (!(scale < Infinity)) return false;
+    for (let k = 0; k < 3; k++) if (!(ext[k] > 0)) ext[k] = Math.max(1e-30, scale * 1e-12);
+    const target = Math.min(8 * nleaf, 1 << 22), base = Math.cbrt(target / (ext[0] * ext[1] * ext[2]));
+    const res = [0, 1, 2].map((k) => Math.max(1, Math.min(256, Math.ceil(ext[k] * base) || 1)));
+    const hs = [ext[0] / res[0], ext[1] / res[1], ext[2] / res[2]];
+    const cell = (x, k) => { const c = Math.floor((x - mn[k]) / hs[k]); return c < 0 ? 0 : c >= res[k] ? res[k] - 1 : c; };
+    const ncell = res[0] * res[1] * res[2], start = new Int32Array(ncell + 1);
+    let total = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      const items = pass ? new Int32Array(total) : null, fill = pass ? start.slice(0, ncell) : null;
+      for (let nd = 0; nd < nn; nd++) {
+        if (L[nd] >= 0) continue;
+        const o = nd * 6, i0 = cell(B[o], 0), i1 = cell(B[o + 3], 0), j0 = cell(B[o + 1], 1), j1 = cell(B[o + 4], 1), k0 = cell(B[o + 2], 2), k1 = cell(B[o + 5], 2);
+        if (!pass) { total += (i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1); if (total > 6e7) return false; }
+        for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) for (let k = k0; k <= k1; k++) {
+          const c = (i * res[1] + j) * res[2] + k;
+          if (pass) items[fill[c]++] = nd; else start[c + 1]++;
+        }
+      }
+      if (!pass) for (let c = 0; c < ncell; c++) start[c + 1] += start[c];
+      else return { cell, res, start, items, scale, stamp: new Int32Array(nn), mark: 0, cr: new Int32Array(16), ct: new Float64Array(16), cf: new Int32Array(16), ar: new Int32Array(16), at: new Float64Array(16) };
+    }
+    return false;
+  };
+  const hit = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => short(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, false);
+  const any = (ox, oy, oz, dx, dy, dz, tmax, skip, tmin) => short(ox, oy, oz, dx, dy, dz, tmax, skip, tmin, true);
   const api_ = { hit, any, face: -1 };   // face: the face the last hit() found (-1 for none)
   return api_;
 }

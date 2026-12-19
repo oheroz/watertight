@@ -92,7 +92,7 @@ const counts = (x) => [
   ['Degenerate faces', x.degenerateFaces], ['Disjoint shells', x.disjointShells],
   ['Self-intersecting pairs', x.selfIntersections === null ? 'not checked' : x.selfIntersections],
 ];
-lines.push(`-> ${path.basename(input)}: ${parsed.format} STL, ${E.fmtInt(parsed.count)} triangles${parsed.invalidValues ? `, ${E.fmtInt(parsed.invalidValues)} invalid coordinates (NaN or infinite) replaced by 0` : ''}`);
+lines.push(`-> ${path.basename(input)}: ${parsed.format} STL, ${E.fmtInt(parsed.count)} triangles${parsed.invalidValues ? `, ${E.fmtInt(parsed.droppedTriangles || 0)} triangles with invalid coordinates (NaN, infinite or absurdly large) dropped` : ''}${parsed.commaDecimals ? `, ${E.fmtInt(parsed.commaDecimals)} decimal commas read as points` : ''}`);
 lines.push('-> Analyzing file');
 for (const [k, v] of counts(b)) lines.push(`--> ${v} ${k}`);
 lines.push('-> Repairing');

@@ -213,7 +213,8 @@ function buildConsole(job) {
   const sizeStr = job.size > 1048576 ? (job.size / 1048576).toFixed(1) + ' MB' : (job.size / 1024).toFixed(0) + ' KB';
   L.push({ t: `-> Loading ${job.name}${job.sample ? ' (generated sample)' : ''}`, cls: 'head' });
   L.push({ t: `--> ${r.format} STL, ${fmt(r.counts.rawTriangles)} triangles, ${sizeStr}` });
-  if (r.invalidValues) L.push({ t: `--> ${fmt(r.invalidValues)} invalid coordinate${r.invalidValues === 1 ? '' : 's'} (not a number or infinite) set to 0; the file is damaged, check the result in the viewer`, cls: 'warn' });
+  if (r.invalidValues) L.push({ t: `--> ${fmt(r.droppedTriangles || 0)} triangle${r.droppedTriangles === 1 ? '' : 's'} with invalid coordinates (not a number, infinite or absurdly large) dropped; the file is damaged, the holes they leave are filled`, cls: 'warn' });
+  if (r.commaDecimals) L.push({ t: `--> Read ${fmt(r.commaDecimals)} number${r.commaDecimals === 1 ? '' : 's'} written with a decimal comma (1,5 = 1.5)` });
   if (job.note) L.push({ t: '--> ' + job.note, cls: 'warn' });
   L.push({ t: '-> Analyzing file', cls: 'head' });
   const push = (an, after) => {

@@ -46,12 +46,31 @@ function parseSTL(buffer, name) {
     binCount = dv.getUint32(80, true);
     if (84 + binCount * 50 === n) return parseBinary(buffer, binCount);
   }
+  if ((bytes[0] === 0xFF && bytes[1] === 0xFE) || (bytes[0] === 0xFE && bytes[1] === 0xFF)) {   // UTF-16 text with a byte order mark
+    const text = new TextDecoder(bytes[0] === 0xFF ? 'utf-16le' : 'utf-16be').decode(bytes.subarray(2));
+    if (/vertex/i.test(text)) return parseAscii(new TextEncoder().encode(text).buffer);
+  }
   const head = asciiSlice(bytes, 0, Math.min(n, 4096)).toLowerCase();
   if (/^\s*solid/.test(head) && (head.includes('facet') || head.includes('vertex') || head.includes('endsolid'))) return parseAscii(buffer);
   if (dv && binCount > 0 && 84 + binCount * 50 <= n) return parseBinary(buffer, binCount);
   const more = asciiSlice(bytes, 0, Math.min(n, 65536)).toLowerCase();
   if (more.includes('vertex')) return parseAscii(buffer);
   throw new Error('This does not look like an STL file (no binary triangle table and no ASCII facets found).');
+}
+
+// Coordinates beyond this are damage, not geometry (1e12 mm is a million km), and their products would overflow the predicates.
+const MAX_COORD = 1e12;
+// Removes in place every triangle with a NaN coordinate (invalid values are stored as NaN); returns the number kept.
+function dropInvalidTriangles(tris, count) {
+  let w = 0;
+  for (let i = 0; i < count; i++) {
+    let bad = false;
+    for (let k = 0; k < 9; k++) if (tris[i * 9 + k] !== tris[i * 9 + k]) { bad = true; break; }
+    if (bad) continue;
+    if (w !== i) tris.copyWithin(w * 9, i * 9, i * 9 + 9);
+    w++;
+  }
+  return w;
 }
 
 function parseBinary(buffer, count) {
@@ -63,17 +82,21 @@ function parseBinary(buffer, count) {
     normals[t3] = dv.getFloat32(o, true); normals[t3 + 1] = dv.getFloat32(o + 4, true); normals[t3 + 2] = dv.getFloat32(o + 8, true);
     for (let k = 0; k < 9; k++) {
       const v = dv.getFloat32(o + 12 + k * 4, true);
-      if (v === v && v !== Infinity && v !== -Infinity) tris[t9 + k] = v; else { tris[t9 + k] = 0; invalid++; }
+      if (v === v && Math.abs(v) <= MAX_COORD) tris[t9 + k] = v; else { tris[t9 + k] = NaN; invalid++; }
     }
     o += 50;
   }
+  const kept = invalid ? dropInvalidTriangles(tris, count) : count;
   for (let i = 0; i < normals.length; i++) if (!(normals[i] === normals[i]) || Math.abs(normals[i]) === Infinity) normals[i] = 0;
   const header = asciiSlice(new Uint8Array(buffer), 0, 80).replace(/\0+$/, '').trim();
-  return { tris, normals, count, format: 'binary', header, invalidValues: invalid };
+  if (kept < count) return { tris: tris.subarray(0, kept * 9), normals: null, count: kept, format: 'binary', header, invalidValues: invalid, droppedTriangles: count - kept };
+  return { tris, normals, count, format: 'binary', header, invalidValues: invalid, droppedTriangles: 0 };
 }
 
 function parseAscii(buffer) {
-  const text = new TextDecoder('utf-8').decode(buffer);
+  // Keywords are matched case-insensitively; the replacement keeps every offset (only ASCII letters change).
+  const raw = new TextDecoder('utf-8').decode(buffer), text = raw.replace(/[A-Z]+/g, w => w.toLowerCase());
+  let commaDecimals = 0;
   let cap = 4096, tris = new Float32Array(cap * 9), nv = 0;   // nv = vertex count
   let ncap = 4096, normals = new Float32Array(ncap * 3), nn = 0, invalid = 0;
   const len = text.length;
@@ -91,8 +114,11 @@ function parseAscii(buffer) {
       while (at < len) { const c = text.charCodeAt(at); if (c === 32 || c === 9 || c === 13 || c === 10) at++; else break; }
       const st = at;
       while (at < len) { const c = text.charCodeAt(at); if (c === 32 || c === 9 || c === 13 || c === 10) break; at++; }
-      const num = parseFloat(text.substring(st, at));
-      if (num !== num || Math.abs(num) === Infinity) { ok = false; vals[k] = 0; } else vals[k] = num;
+      let tok = text.substring(st, at);
+      // A decimal comma ("1,5") is read as a decimal point; parseFloat would silently stop at the comma.
+      if (tok.indexOf(',') > 0 && /^[-+]?\d*,\d+(e[-+]?\d+)?$/.test(tok)) { tok = tok.replace(',', '.'); commaDecimals++; }
+      const num = tok ? Number(tok) : NaN;
+      if (num !== num || !(Math.abs(num) <= MAX_COORD)) { ok = false; vals[k] = NaN; } else vals[k] = num;
     }
     if (isV) {
       if (!ok) invalid++;
@@ -100,15 +126,18 @@ function parseAscii(buffer) {
       tris[nv * 3] = vals[0]; tris[nv * 3 + 1] = vals[1]; tris[nv * 3 + 2] = vals[2]; nv++;
     } else {
       if ((nn + 1) * 3 > normals.length) { const t = new Float32Array(normals.length * 2); t.set(normals); normals = t; }
+      if (!ok) vals[0] = vals[1] = vals[2] = 0;
       normals[nn * 3] = vals[0]; normals[nn * 3 + 1] = vals[1]; normals[nn * 3 + 2] = vals[2]; nn++;
     }
     p = at;
   }
-  const count = Math.floor(nv / 3);
-  const m = text.match(/^\s*solid\s*([^\r\n]*)/i);
+  const all = Math.floor(nv / 3);
+  const count = invalid ? dropInvalidTriangles(tris, all) : all;
+  const m = raw.match(/^\s*solid\s*([^\r\n]*)/i);
   return {
-    tris: tris.subarray(0, count * 9), normals: nn === count ? normals.subarray(0, count * 3) : null,
-    count, format: 'ascii', header: m ? m[1].trim() : '', invalidValues: invalid, danglingVertices: nv - count * 3,
+    tris: tris.subarray(0, count * 9), normals: nn === all && count === all ? normals.subarray(0, count * 3) : null,
+    count, format: 'ascii', header: m ? m[1].trim() : '', invalidValues: invalid, droppedTriangles: all - count,
+    danglingVertices: nv - all * 3, commaDecimals,
   };
 }
 
@@ -1248,7 +1277,7 @@ function analyze(mesh, topo, ctx) {
     res.selfIntersections = si.pairs; res.selfIntersectingFaces = si.faces; res.selfIntersectionsTruncated = !!si.truncated;
   } else { res.selfIntersections = null; res.selfIntersectingFaces = new Uint32Array(0); }
   res.clean = res.nakedEdges === 0 && res.nonManifoldEdges === 0 && res.invertedNormals === 0 && res.duplicateFaces === 0 && res.degenerateFaces === 0 && conflicts === 0;
-  res.printable = res.nakedEdges === 0 && res.nonManifoldEdges === 0 && res.invertedNormals === 0 && res.duplicateFaces === 0 && conflicts === 0;
+  res.printable = alive > 0 && res.nakedEdges === 0 && res.nonManifoldEdges === 0 && res.invertedNormals === 0 && res.duplicateFaces === 0 && conflicts === 0;
   return res;
 }
 
@@ -1716,7 +1745,7 @@ function repair(parsed, options, progress) {
     mergeSkipped,
     original: snapBefore, repaired: snapAfter,
     counts: { rawTriangles: count, vertsBefore: before.stats.vertices, vertsAfter: after.stats.vertices, trisBefore: before.stats.triangles, trisAfter: after.stats.triangles },
-    format: parsed.format, header: parsed.header, invalidValues: parsed.invalidValues || 0,
+    format: parsed.format, header: parsed.header, invalidValues: parsed.invalidValues || 0, droppedTriangles: parsed.droppedTriangles || 0, commaDecimals: parsed.commaDecimals || 0,
   };
 }
 

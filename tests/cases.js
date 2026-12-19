@@ -298,5 +298,24 @@ function runCases(E, run, check, sum) {
     // (a few float32 crossings stay where the walls touch: the untangle stops before it would eat into the panels)
     check('touching panels merged into one solid, no panel lost', r.after.printable && r.after.shells === 1 && !!r.merge && r.after.stats.volume > 0.85 * r.before.stats.volume, sum(r.after) + ' pairs=' + r.after.selfIntersections + ' vol ' + r.after.stats.volume.toFixed(1) + ' vs parts ' + r.before.stats.volume.toFixed(1));
   }
+  {
+    // parsing damaged and unusual files: capital keywords, decimal commas, UTF-16, NaN / huge coordinates
+    const tri = (a, b, c) => `FACET NORMAL 0 0 0\n OUTER LOOP\n  VERTEX ${a}\n  VERTEX ${b}\n  VERTEX ${c}\n ENDLOOP\nENDFACET\n`;
+    const tet = (a, b, c, d) => 'SOLID Tet\n' + tri(a, c, b) + tri(a, b, d) + tri(a, d, c) + tri(b, c, d) + 'ENDSOLID\n';
+    const enc = (str) => new TextEncoder().encode(str).buffer;
+    const up = E.parseSTL(enc(tet('0 0 0', '1,5 0 0', '0 1,5 0', '0 0 1,5')));
+    let maxc = 0; for (let i = 0; i < up.tris.length; i++) maxc = Math.max(maxc, up.tris[i]);
+    check('capital keywords and decimal commas read', up.count === 4 && up.commaDecimals === 9 && up.header === 'Tet' && maxc === 1.5, up.count + ' commas ' + up.commaDecimals + ' max ' + maxc);
+    const text = tet('0 0 0', '2 0 0', '0 2 0', '0 0 2').toLowerCase(), u16 = new Uint8Array(2 + text.length * 2);
+    u16[0] = 0xFF; u16[1] = 0xFE; for (let i = 0; i < text.length; i++) u16[2 + i * 2] = text.charCodeAt(i);
+    check('UTF-16 ASCII STL read', E.parseSTL(u16.buffer).count === 4);
+    const bad = E.parseSTL(enc(tet('0 0 0', '2 0 0', '0 2 0', '0 0 2').replace('VERTEX 0 0 2', 'VERTEX nan 0 2')));
+    check('triangle with NaN coordinate dropped, not pulled to 0', bad.count === 3 && bad.droppedTriangles === 1, bad.count + ' dropped ' + bad.droppedTriangles);
+    const huge = S.cube(10); for (let k = 0; k < 9; k += 3) huge.tris[k] = 1e38; // one triangle stretched to absurd coordinates
+    const r = run('cube with one absurd triangle', E.parseSTL(E.exportBinarySTL(Float64Array.from(huge.tris), Uint32Array.from({ length: huge.count * 3 }, (_, i) => i), huge.count, 'x')));
+    check('absurd triangle dropped and hole filled', r.after.clean && Math.abs(r.after.stats.volume - 1000) < 1e-6, sum(r.after));
+    const empty = run('all triangles degenerate', soupFrom((s2) => { s2.tri(p(0,0,0), p(1,0,0), p(2,0,0)); s2.tri(p(0,0,0), p(0,0,0), p(0,0,0)); }));
+    check('nothing left is not printable', !empty.after.printable && empty.after.stats.triangles === 0, sum(empty.after));
+  }
 }
 if (typeof module !== 'undefined') module.exports = runCases;

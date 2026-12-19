@@ -1,7 +1,10 @@
 #!/usr/bin/env node
 /* Run the engine over every file listed in tests/corpus.json (made by tests/make_corpus.py) and tally what is left.
 
-   node tests/corpus-node.js [--only name] [--max-mb 50] [--merge-time 120] [--out results.json]
+   node tests/corpus-node.js [--only name] [--max-mb 50] [--merge-time 120] [--out results.json] [--force]
+
+   The default results file (tests/out/corpus-results.json) is replaced on every run; a file named with --out is
+   never replaced unless --force is given.
 */
 'use strict';
 const fs = require('fs');
@@ -10,6 +13,10 @@ const E = require('../src/engine.js');
 const args = process.argv.slice(2);
 const opt = (k, d) => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : d; };
 const only = opt('--only', null), maxMb = Number(opt('--max-mb', 1e9)), mergeTime = opt('--merge-time', null), out = opt('--out', path.join(__dirname, 'out', 'corpus-results.json'));
+if (args.includes('--out')) {
+  try { require('../tools/safe_write.js').checkTarget(out, { force: args.includes('--force'), what: 'results', flag: '--out' }); }
+  catch (e) { console.error('Error: ' + e.message); process.exit(1); }
+}
 const list = JSON.parse(fs.readFileSync(path.join(__dirname, 'corpus.json'), 'utf8'));
 const rows = [];
 const t0 = Date.now();

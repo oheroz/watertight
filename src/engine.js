@@ -2569,8 +2569,11 @@ function mergeShells(mesh, comp, opts) {
   // exact points: homogeneous BigInt (x, y, z, w), w > 0, reduced; original vertices keep their index with w = 1
   const PX = [], PY = [], PZ = [], PW = []; let DA = new Float64Array(Math.max(64, nv0 * 6)); let np = 0;
   const gcd = (a, b) => { if (a < 0n) a = -a; if (b < 0n) b = -b; while (b) { const t = a % b; a = b; b = t; } return a; };
+  let PU = new Uint8Array(Math.max(64, nv0 * 2));   // 1 where w = 1 (the approximate coordinates are then exact)
   const pushPoint = (x, y, z, w) => {
     if ((np + 1) * 3 > DA.length) { const t = new Float64Array(DA.length * 2); t.set(DA); DA = t; }
+    if (np + 1 > PU.length) { const t = new Uint8Array(PU.length * 2); t.set(PU); PU = t; }
+    PU[np] = w === 1n ? 1 : 0;
     PX.push(x); PY.push(y); PZ.push(z); PW.push(w);
     DA[np * 3] = Number(x) / Number(w); DA[np * 3 + 1] = Number(y) / Number(w); DA[np * 3 + 2] = Number(z) / Number(w);
     return np++;
@@ -2605,7 +2608,9 @@ function mergeShells(mesh, comp, opts) {
   }
   const addExact = (x, y, z, w) => {
     if (w < 0n) { x = -x; y = -y; z = -z; w = -w; }
-    let g = gcd(gcd(x, y), gcd(z, w)); if (g > 1n) { x /= g; y /= g; z /= g; w /= g; }
+    // gcd of all four (stops as soon as it is 1: the same value as gcd(gcd(x, y), gcd(z, w)))
+    let g = gcd(w, x); if (g !== 1n) { g = gcd(g, y); if (g !== 1n) g = gcd(g, z); }
+    if (g > 1n) { x /= g; y /= g; z /= g; w /= g; }
     const nw = Number(w), ax = Number(x) / nw, ay = Number(y) / nw, az = Number(z) / nw;
     if (ax !== ax || ay !== ay || az !== az) {   // never for a real point (w > 0); kept by value all the same
       const key = x + ',' + y + ',' + z + ',' + w;
@@ -2665,6 +2670,8 @@ function mergeShells(mesh, comp, opts) {
     const M = Math.max(Math.abs(pu), Math.abs(pv), Math.abs(qu), Math.abs(qv), Math.abs(ru), Math.abs(rv), 1);
     const bound = 1e-13 * M * (Math.abs(qu - pu) + Math.abs(qv - pv) + Math.abs(ru - pu) + Math.abs(rv - pv)) + 1e-13 * (Math.abs(a) + Math.abs(b));
     if (val > bound) return 1; if (val < -bound) return -1;
+    // three points with w = 1 and integer coordinates below 2^24: every operation above was exact
+    if (PU[p] & PU[q2] & PU[r] && M <= 16777216) return val > 0 ? 1 : val < 0 ? -1 : 0;
     const e = orientBig(k, p, q2, r); return e > 0n ? 1 : e < 0n ? -1 : 0;
   };
   // p strictly between a and b on the (exactly collinear) segment a-b
@@ -2941,7 +2948,9 @@ function mergeShells(mesh, comp, opts) {
   // nothing and pass through no point; the faces of the resulting maximal planar graph are the triangles
   function exactTriangulate(k, ids, cons) {
     const n = ids.length;
-    const o = (i, j, l) => orientSign(k, ids[i], ids[j], ids[l]);
+    // the same orientations are asked many times: each ordered triple is computed once
+    const memo = n <= 160 ? new Int8Array(n * n * n) : null;
+    const o = memo ? (i, j, l) => { const key = (i * n + j) * n + l; let r = memo[key]; if (r === 0) { r = orientSign(k, ids[i], ids[j], ids[l]) + 2; memo[key] = r; } return r - 2; } : (i, j, l) => orientSign(k, ids[i], ids[j], ids[l]);
     const accSet = new Set(), acc = [], adj = [];
     for (let i = 0; i < n; i++) adj.push(new Set());
     const add = (i, j) => { const key = i < j ? i * n + j : j * n + i; if (accSet.has(key)) return; accSet.add(key); acc.push(i, j); adj[i].add(j); adj[j].add(i); };
@@ -2950,7 +2959,7 @@ function mergeShells(mesh, comp, opts) {
       const o1 = o(a, b, c2), o2 = o(a, b, d); if (!(o1 * o2 < 0)) return false;
       const o3 = o(c2, d, a), o4 = o(c2, d, b); return o3 * o4 < 0;
     };
-    const through = (a, b) => { for (let m = 0; m < n; m++) if (m !== a && m !== b && onSegment(k, ids[a], ids[b], ids[m])) return true; return false; };
+    const through = (a, b) => { for (let m = 0; m < n; m++) if (m !== a && m !== b && ids[m] !== ids[a] && ids[m] !== ids[b] && o(a, b, m) === 0 && between(k, ids[a], ids[b], ids[m])) return true; return false; };
     for (const [i, j] of cons) { if (through(i, j)) return null; add(i, j); }
     for (let p = 0; p < acc.length; p += 2) for (let r = p + 2; r < acc.length; r += 2) if (crosses(acc[p], acc[p + 1], acc[r], acc[r + 1])) return null;
     const cand = [];

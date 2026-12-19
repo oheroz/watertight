@@ -3450,8 +3450,14 @@ function edt(src, dims) {
   const [nx, ny, nz] = dims, INF = 1e20, D = new Float32Array(nx * ny * nz);
   for (let i = 0; i < D.length; i++) D[i] = src[i] ? 0 : INF;
   const n = Math.max(nx, ny, nz), f = new Float64Array(n), d = new Float64Array(n), v = new Int32Array(n), z = new Float64Array(n + 1);
-  const pass = (len, get, set) => {
-    for (let q = 0; q < len; q++) f[q] = get(q);
+  const FINF = Math.fround(INF);
+  // one line of len values from D[b], D[b + st], ...; a line with no finite value stays as it is (each result would
+  // be FINF + r * r, and r * r is far below half a float32 step at 1e20, so it rounds back to FINF), and so does a
+  // line of zeros (every point is its own nearest source)
+  const pass = (b, st, len) => {
+    let finite = false, nonzero = false;
+    for (let q = 0, o = b; q < len; q++, o += st) { const x = D[o]; f[q] = x; if (x !== FINF) finite = true; if (x !== 0) nonzero = true; }
+    if (!finite || !nonzero) return;
     let k = 0; v[0] = 0; z[0] = -INF; z[1] = INF;
     for (let q = 1; q < len; q++) {
       let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
@@ -3460,11 +3466,11 @@ function edt(src, dims) {
     }
     k = 0;
     for (let q = 0; q < len; q++) { while (z[k + 1] < q) k++; const r = q - v[k]; d[q] = r * r + f[v[k]]; }
-    for (let q = 0; q < len; q++) set(q, d[q]);
+    for (let q = 0, o = b; q < len; q++, o += st) D[o] = d[q];
   };
-  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) { const b = (i * ny + j) * nz; pass(nz, (q) => D[b + q], (q, x) => { D[b + q] = x; }); }
-  for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) { const b = i * ny * nz + k; pass(ny, (q) => D[b + q * nz], (q, x) => { D[b + q * nz] = x; }); }
-  for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) { const b = j * nz + k; pass(nx, (q) => D[b + q * ny * nz], (q, x) => { D[b + q * ny * nz] = x; }); }
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) pass((i * ny + j) * nz, 1, nz);
+  for (let i = 0; i < nx; i++) for (let k = 0; k < nz; k++) pass(i * ny * nz + k, nz, ny);
+  for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) pass(j * nz + k, ny * nz, nx);
   return D;
 }
 /* Stable sort of vals[lo..hi) by keys[lo..hi) (both permuted together), ascending. For finite keys this gives exactly
@@ -3709,11 +3715,19 @@ function hollowFill(mesh, radius, voxel, variant) {
   // ball centres: empty voxels at least R away from the solid, connected to the grid border
   const D = edt(solid, dims), R2 = R * R;
   const reach = new Uint8Array(N), queue = new Int32Array(N); let qn = 0;
-  const push = (v) => { if (!reach[v] && D[v] >= R2) { reach[v] = 1; queue[qn++] = v; } };
-  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) push((i * ny + j) * nz + k);
+  const sxy = ny * nz;
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) {
+    const v = (i * ny + j) * nz + k; if (!reach[v] && D[v] >= R2) { reach[v] = 1; queue[qn++] = v; }
+  }
   for (let qi = 0; qi < qn; qi++) {
-    const v = queue[qi], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-    if (i > 0) push(v - ny * nz); if (i < nx - 1) push(v + ny * nz); if (j > 0) push(v - nz); if (j < ny - 1) push(v + nz); if (k > 0) push(v - 1); if (k < nz - 1) push(v + 1);
+    const v = queue[qi], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0;
+    let u;
+    if (i > 0) { u = v - sxy; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (i < nx - 1) { u = v + sxy; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (j > 0) { u = v - nz; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (j < ny - 1) { u = v + nz; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (k > 0) { u = v - 1; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
+    if (k < nz - 1) { u = v + 1; if (!reach[u] && D[u] >= R2) { reach[u] = 1; queue[qn++] = u; } }
   }
   // space the ball reaches: within R of a reachable centre
   const Dc = edt(reach, dims);
@@ -3726,10 +3740,14 @@ function hollowFill(mesh, radius, voxel, variant) {
     if (!fill[s] || comp[s] >= 0) continue;
     let head = 0, tail = 0; queue[tail++] = s; comp[s] = nc;
     while (head < tail) {
-      const v = queue[head++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-      for (const u of [i > 0 ? v - ny * nz : -1, i < nx - 1 ? v + ny * nz : -1, j > 0 ? v - nz : -1, j < ny - 1 ? v + nz : -1, k > 0 ? v - 1 : -1, k < nz - 1 ? v + 1 : -1]) {
-        if (u >= 0 && fill[u] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
-      }
+      const v = queue[head++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0;
+      let u;
+      if (i > 0 && fill[u = v - sxy] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (i < nx - 1 && fill[u = v + sxy] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (j > 0 && fill[u = v - nz] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (j < ny - 1 && fill[u = v + nz] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (k > 0 && fill[u = v - 1] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
+      if (k < nz - 1 && fill[u = v + 1] && comp[u] < 0) { comp[u] = nc; queue[tail++] = u; }
     }
     sizes.push(tail); nc++;
   }
@@ -3743,10 +3761,14 @@ function hollowFill(mesh, radius, voxel, variant) {
     if ((i > 0 && open(v - ny * nz)) || (i < nx - 1 && open(v + ny * nz)) || (j > 0 && open(v - nz)) || (j < ny - 1 && open(v + nz)) || (k > 0 && open(v - 1)) || (k < nz - 1 && open(v + 1))) { dist[v] = 0; queue[qt++] = v; }
   }
   while (qh < qt) {
-    const v = queue[qh++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0, d = dist[v] + 1;
-    for (const u of [i > 0 ? v - ny * nz : -1, i < nx - 1 ? v + ny * nz : -1, j > 0 ? v - nz : -1, j < ny - 1 ? v + nz : -1, k > 0 ? v - 1 : -1, k < nz - 1 ? v + 1 : -1]) {
-      if (u >= 0 && fill[u] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
-    }
+    const v = queue[qh++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0, d = dist[v] + 1;
+    let u;
+    if (i > 0 && fill[u = v - sxy] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (i < nx - 1 && fill[u = v + sxy] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (j > 0 && fill[u = v - nz] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (j < ny - 1 && fill[u = v + nz] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (k > 0 && fill[u = v - 1] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
+    if (k < nz - 1 && fill[u = v + 1] && dist[u] < 0) { dist[u] = d; queue[qt++] = u; }
   }
   const depth = new Int32Array(nc).fill(-1);             // -1: no opening at this voxel size
   for (let v = 0; v < N; v++) if (fill[v] && dist[v] > depth[comp[v]]) depth[comp[v]] = dist[v];
@@ -3761,18 +3783,30 @@ function hollowFill(mesh, radius, voxel, variant) {
   // touching face, and hairline gaps next to the hollow are covered too.
   const inside = new Uint8Array(N);
   for (let v = 0; v < N; v++) if (fill[v] && keep[comp[v]]) inside[v] = 1;
+  // each layer adds the solid voxels among the 26 neighbours of the grown ones: a 3x3x3 dilation, done one axis at a
+  // time (the same set)
   let grown = inside;
-  for (let layer = 0; layer < 2; layer++) {
-    const next = grown.slice();
-    for (let v = 0; v < N; v++) {
-      if (!grown[v]) continue;
-      const k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) for (let dk = -1; dk <= 1; dk++) {
-        const a2 = i + di, b2 = j + dj, c2 = k + dk; if (a2 < 0 || b2 < 0 || c2 < 0 || a2 >= nx || b2 >= ny || c2 >= nz) continue;
-        const u = (a2 * ny + b2) * nz + c2; if (solid[u]) next[u] = 1;
+  {
+    const da = new Uint8Array(N), db = new Uint8Array(N);
+    for (let layer = 0; layer < 2; layer++) {
+      for (let r = 0; r < nx * ny; r++) {   // along k: grown -> da
+        const b = r * nz;
+        for (let k = 0; k < nz; k++) da[b + k] = grown[b + k] | (k > 0 ? grown[b + k - 1] : 0) | (k < nz - 1 ? grown[b + k + 1] : 0);
       }
+      for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {   // along j: da -> db
+        const b = (i * ny + j) * nz;
+        for (let k = 0; k < nz; k++) db[b + k] = da[b + k] | (j > 0 ? da[b + k - nz] : 0) | (j < ny - 1 ? da[b + k + nz] : 0);
+      }
+      const next = new Uint8Array(N);
+      for (let i = 0; i < nx; i++) {   // along i: db -> da, then the new layer
+        const b0 = i * sxy;
+        for (let t = 0; t < sxy; t++) {
+          const v = b0 + t, d = db[v] | (i > 0 ? db[v - sxy] : 0) | (i < nx - 1 ? db[v + sxy] : 0);
+          next[v] = grown[v] || (d && solid[v]) ? 1 : 0;
+        }
+      }
+      grown = next;
     }
-    grown = next;
   }
   // the boundary of the voxels, made a 2-manifold first: no two voxels may touch only along an edge or at a
   // corner (inside or outside), so every edge of the surface has two faces and every vertex one fan
@@ -3782,26 +3816,55 @@ function hollowFill(mesh, radius, voxel, variant) {
     blockBad[mask] = parts(1) > 1 || parts(0) > 1 ? 1 : 0;
   }
   const sx = ny * nz, sy = nz;
-  for (let round = 0; round < 50; round++) {
-    let changed = 0;
-    for (let i = 0; i < nx - 1; i++) for (let j = 0; j < ny - 1; j++) for (let k = 0; k < nz - 1; k++) {
-      const v = (i * ny + j) * nz + k;
-      let mask = 0; for (let t = 0; t < 8; t++) if (grown[v + (t & 1 ? sx : 0) + (t & 2 ? sy : 0) + (t & 4 ? 1 : 0)]) mask |= 1 << t;
-      if (!blockBad[mask]) continue;
-      for (let t = 0; t < 8; t++) grown[v + (t & 1 ? sx : 0) + (t & 2 ? sy : 0) + (t & 4 ? 1 : 0)] = 1;
-      changed++;
+  // The blocks are scanned in order and fixed in place. A row of blocks (fixed i, j) is scanned again only when one
+  // of its voxels was set since its last scan began: otherwise every block of it has the mask it had then, and none
+  // was bad (a bad block sets its voxels). Each scanned row reads the 2 x 2 columns at k and at k + 1; the k + 1 half
+  // of one block is the k half of the next unless the block was set.
+  {
+    const rows = (nx - 1) * (ny - 1);
+    let need = new Uint8Array(Math.max(1, rows)).fill(1), needNext = new Uint8Array(Math.max(1, rows));
+    const touch = (i, j) => {   // the voxels of block row (i, j) were set: rows (i-1..i+1, j-1..j+1) may change
+      for (let a = Math.max(0, i - 1); a <= Math.min(nx - 2, i + 1); a++) for (let b = Math.max(0, j - 1); b <= Math.min(ny - 2, j + 1); b++) {
+        if (a < i || (a === i && b <= j)) needNext[a * (ny - 1) + b] = 1; else need[a * (ny - 1) + b] = 1;
+      }
+    };
+    for (let round = 0; round < 50; round++) {
+      let changed = 0;
+      for (let i = 0; i < nx - 1; i++) for (let j = 0; j < ny - 1; j++) {
+        if (!need[i * (ny - 1) + j]) continue;
+        const v0 = (i * ny + j) * nz;
+        let set = false;
+        let low = (grown[v0] ? 1 : 0) | (grown[v0 + sx] ? 2 : 0) | (grown[v0 + sy] ? 4 : 0) | (grown[v0 + sx + sy] ? 8 : 0);
+        for (let k = 0; k < nz - 1; k++) {
+          const v = v0 + k + 1;
+          const high = (grown[v] ? 1 : 0) | (grown[v + sx] ? 2 : 0) | (grown[v + sy] ? 4 : 0) | (grown[v + sx + sy] ? 8 : 0);
+          if (!blockBad[low | (high << 4)]) { low = high; continue; }
+          const w = v - 1;
+          grown[w] = 1; grown[w + sx] = 1; grown[w + sy] = 1; grown[w + sx + sy] = 1; grown[v] = 1; grown[v + sx] = 1; grown[v + sy] = 1; grown[v + sx + sy] = 1;
+          changed++; set = true; low = 15;
+        }
+        if (set) touch(i, j);
+      }
+      if (!changed) break;
+      const t = need; need = needNext; needNext = t; needNext.fill(0);
     }
-    if (!changed) break;
   }
   // close pockets the voxels enclose (after the fix no pocket touches the outside at an edge or corner), so the
   // filling has no cavities
   {
     const outside = new Uint8Array(N); let qh2 = 0, qt2 = 0;
-    const seedOut = (v) => { if (!grown[v] && !outside[v]) { outside[v] = 1; queue[qt2++] = v; } };
-    for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) seedOut((i * ny + j) * nz + k);
+    for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < nz; k++) if (i === 0 || j === 0 || k === 0 || i === nx - 1 || j === ny - 1 || k === nz - 1) {
+      const v = (i * ny + j) * nz + k; if (!grown[v] && !outside[v]) { outside[v] = 1; queue[qt2++] = v; }
+    }
     while (qh2 < qt2) {
-      const v = queue[qh2++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / (ny * nz)) | 0;
-      if (i > 0) seedOut(v - ny * nz); if (i < nx - 1) seedOut(v + ny * nz); if (j > 0) seedOut(v - nz); if (j < ny - 1) seedOut(v + nz); if (k > 0) seedOut(v - 1); if (k < nz - 1) seedOut(v + 1);
+      const v = queue[qh2++], k = v % nz, j = ((v / nz) | 0) % ny, i = (v / sxy) | 0;
+      let u;
+      if (i > 0 && !grown[u = v - sxy] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (i < nx - 1 && !grown[u = v + sxy] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (j > 0 && !grown[u = v - nz] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (j < ny - 1 && !grown[u = v + nz] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (k > 0 && !grown[u = v - 1] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
+      if (k < nz - 1 && !grown[u = v + 1] && !outside[u]) { outside[u] = 1; queue[qt2++] = u; }
     }
     for (let v = 0; v < N; v++) if (!outside[v]) grown[v] = 1;
   }

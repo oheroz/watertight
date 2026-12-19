@@ -109,6 +109,12 @@ h1, h2, h3 { font-family: var(--font-display); margin: 0; text-wrap: balance; }
 .console b.ok { color: var(--console-ok); } .console b.bad { color: var(--console-bad); } .console b.warn { color: var(--console-warn); }
 .console .q { color: var(--console-dim); cursor: help; position: relative; }
 .console .q:hover::after, .console .q:focus::after { content: attr(data-tip); position: absolute; left: 0; top: 1.6em; z-index: 5; width: 300px; max-width: 70vw; background: #1e242b; color: #e5eaf0; border: 1px solid #333c47; border-radius: 6px; padding: 8px 10px; font-size: 12.5px; line-height: 1.4; white-space: normal; font-family: var(--font-body); box-shadow: 0 8px 24px rgba(0,0,0,.4); }
+.console .tip { color: #9cc3ff; margin-top: 6px; }
+.console .dim { color: var(--console-dim); margin-top: 8px; }
+.hintbox { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent); background: var(--accent-soft); border-radius: var(--radius); font-size: 14px; }
+.hintbox[hidden] { display: none; }
+.hintbox p { margin: 0; flex: 1 1 260px; }
+.stalenote { color: var(--warn); font-size: 13px; }
 .console .bar { height: 6px; background: #22282f; border-radius: 3px; margin-top: 10px; overflow: hidden; }
 .console .bar i { display: block; height: 100%; background: var(--console-ok); transition: width .25s; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
@@ -126,6 +132,8 @@ h1, h2, h3 { font-family: var(--font-display); margin: 0; text-wrap: balance; }
 .canvas-box { position: relative; background: linear-gradient(180deg, var(--surface-2), var(--surface)); border: 1px solid var(--line); border-radius: var(--radius); min-height: 420px; overflow: hidden; }
 .canvas-box canvas { display: block; width: 100%; height: 100%; position: absolute; inset: 0; touch-action: none; }
 .canvas-box .hint { position: absolute; left: 10px; bottom: 8px; font-size: 11.5px; color: var(--muted); font-family: var(--font-mono); pointer-events: none; }
+.canvas-box .hint .coarse { display: none; }
+@media (pointer: coarse) { .canvas-box .hint .fine { display: none; } .canvas-box .hint .coarse { display: inline; } }
 .nogl canvas { display: none; }
 .nogl #glMsg { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); padding: 20px; text-align: center; }
 .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 12.5px; color: var(--muted); font-family: var(--font-mono); }
@@ -138,8 +146,8 @@ h1, h2, h3 { font-family: var(--font-display); margin: 0; text-wrap: balance; }
 .stats:empty { display: none; }
 .stat { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .stat .k { font-family: var(--font-mono); font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--muted); }
-.stat .v { font-family: var(--font-display); font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.stat .s { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stat .v { font-family: var(--font-display); font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; line-height: 1.25; }
+.stat .s { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .stage.empty .jobhead, .stage.empty .panes, .stage.empty .stats { display: none; }
 .stage .placeholder { display: none; color: var(--muted); }
 .stage.empty .placeholder { display: block; }
@@ -200,11 +208,14 @@ h1, h2, h3 { font-family: var(--font-display); margin: 0; text-wrap: balance; }
       <span class="pill" id="verdict">—</span>
       <span class="meta" id="jobMeta"></span>
       <span class="spacer"></span>
+      <span class="stalenote" id="staleNote" hidden>Settings changed since this repair.</span>
+      <button class="btn sm" id="cancelBtn" hidden title="Stop this repair">Cancel</button>
       <button class="btn sm" id="rerun" title="Repair again with the current settings">Re-run with current settings</button>
     </div>
     <section class="panes">
       <div class="console-wrap">
         <pre class="console" id="console" aria-live="polite"></pre>
+        <div class="hintbox" id="hint" role="note" hidden></div>
         <div class="actions">
           <button class="btn primary" id="dl" disabled>Download fixed STL</button>
           <button class="btn" id="dlReport" disabled>Save report</button>
@@ -225,7 +236,7 @@ h1, h2, h3 { font-family: var(--font-display); margin: 0; text-wrap: balance; }
         <div class="canvas-box">
           <canvas id="gl"></canvas>
           <div id="glMsg"></div>
-          <div class="hint">drag: orbit · wheel: zoom · right-drag: pan · double-click: fit</div>
+          <div class="hint"><span class="fine">drag: orbit · wheel: zoom · right-drag: pan · double-click: fit</span><span class="coarse">drag: orbit · pinch: zoom</span></div>
         </div>
         <div class="legend" id="legend"></div>
       </div>

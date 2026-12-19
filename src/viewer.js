@@ -89,7 +89,7 @@ function create(canvas, theme) {
     for (const k of Object.keys(state.subsets)) gl.deleteBuffer(state.subsets[k].buf);
     for (const k of Object.keys(state.lines)) gl.deleteBuffer(state.lines[k].buf);
     if (state.vbo) gl.deleteBuffer(state.vbo); if (state.ibo) gl.deleteBuffer(state.ibo); if (state.wireBuf) gl.deleteBuffer(state.wireBuf);
-    state.subsets = {}; state.lines = {}; state.wireBuf = null; state.wireCount = 0;
+    state.subsets = {}; state.lines = {}; state.wireBuf = null; state.wireCount = 0; state.vbo = null; state.ibo = null;
     if (!mesh || !mesh.nf) { state.V = null; state.nf = 0; state.dirty = true; return; }
     const V32 = mesh.V instanceof Float32Array ? mesh.V : Float32Array.from(mesh.V.subarray ? mesh.V.subarray(0, mesh.nv * 3) : mesh.V);
     state.V = V32; state.nv = mesh.nv; state.nf = mesh.nf; state.F = mesh.F;

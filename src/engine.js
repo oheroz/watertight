@@ -2028,6 +2028,25 @@ function findSelfIntersections(mesh, maxList, penTol) {
   return { pairs, faces: Uint32Array.from(faces), truncated: !done };
 }
 
+/* map from three non-negative int32 keys to a non-negative int32 value (open addressing, typed arrays) */
+class IntTripleMap {
+  constructor() { this.size = 1024; this.n = 0; this.alloc(); }
+  alloc() { this.ka = new Int32Array(this.size); this.kb = new Int32Array(this.size); this.kc = new Int32Array(this.size); this.val = new Int32Array(this.size).fill(-1); }
+  slot(a, b, c) { return mix3(a, b, c) & (this.size - 1); }
+  get(a, b, c) {
+    const m = this.size - 1; let h = mix3(a, b, c) & m;
+    while (true) { const v = this.val[h]; if (v < 0) return -1; if (this.ka[h] === a && this.kb[h] === b && this.kc[h] === c) return v; h = (h + 1) & m; }
+  }
+  set(a, b, c, v) {   // a new key (the callers set each key once)
+    if ((this.n + 1) * 2 > this.size) {
+      const { ka, kb, kc, val } = this; this.size *= 2; this.alloc();
+      for (let i = 0; i < val.length; i++) if (val[i] >= 0) this.put(ka[i], kb[i], kc[i], val[i]);
+    }
+    this.put(a, b, c, v); this.n++;
+  }
+  put(a, b, c, v) { const m = this.size - 1; let h = mix3(a, b, c) & m; while (this.val[h] >= 0) h = (h + 1) & m; this.ka[h] = a; this.kb[h] = b; this.kc[h] = c; this.val[h] = v; }
+}
+
 /* ============================================================ merging parts
    Exact union of overlapping shells (a mesh boolean). Every pair of crossing
    triangles is cut along its intersection segment; each resulting piece is kept
@@ -2467,18 +2486,27 @@ function mergeShells(mesh, comp, opts) {
     for (let f = 0; f < nf0; f++) for (let k = 0; k < 3; k++) vshell[F0[f * 3 + k]] = comp[f];
     const vp = new Int32Array(nv0); for (let i = 0; i < nv0; i++) vp[i] = i;
     const vf = (a) => { while (vp[a] !== a) { vp[a] = vp[vp[a]]; a = vp[a]; } return a; };
-    const cells = new Map(), inv = 1 / weldTol;
+    // vertices bucketed by the 32-bit cell key (a typed hash table: the same buckets a Map keyed by cellKey holds,
+    // each in ascending vertex order)
+    const inv = 1 / weldTol;
+    let nused = 0; for (let v = 0; v < nv0; v++) if (vshell[v] >= 0) nused++;
+    const hsize = nextPow2(Math.max(16, nused * 2)), hmask = hsize - 1;
+    const hHead = new Int32Array(hsize).fill(-1), vKey = new Int32Array(nv0), vNext = new Int32Array(nv0).fill(-1), hTail = new Int32Array(nv0);
+    const slotOf = (k) => (Math.imul(k, 0x9E3779B1) >>> 7) & hmask;
+    const bucket = (k) => { let h = slotOf(k); while (true) { const t = hHead[h]; if (t < 0 || vKey[t] === k) return h; h = (h + 1) & hmask; } };
     for (let v = 0; v < nv0; v++) {
       if (vshell[v] < 0) continue;
       const k = cellKey(Math.floor(V0[v * 3] * inv), Math.floor(V0[v * 3 + 1] * inv), Math.floor(V0[v * 3 + 2] * inv));
-      let a = cells.get(k); if (!a) cells.set(k, a = []); a.push(v);
+      vKey[v] = k;
+      const h = bucket(k), t = hHead[h];
+      if (t < 0) { hHead[h] = v; hTail[v] = v; } else { vNext[hTail[t]] = v; hTail[t] = v; }
     }
     for (let v = 0; v < nv0; v++) {
       if (vshell[v] < 0) continue;
       const cx = Math.floor(V0[v * 3] * inv), cy = Math.floor(V0[v * 3 + 1] * inv), cz = Math.floor(V0[v * 3 + 2] * inv);
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
-        const a = cells.get(cellKey(cx + dx, cy + dy, cz + dz)); if (!a) continue;
-        for (const o of a) {
+        const head = hHead[bucket(cellKey(cx + dx, cy + dy, cz + dz))]; if (head < 0) continue;
+        for (let o = head; o >= 0; o = vNext[o]) {
           if (o <= v || vshell[o] === vshell[v]) continue;
           const ex = V0[o * 3] - V0[v * 3], ey = V0[o * 3 + 1] - V0[v * 3 + 1], ez = V0[o * 3 + 2] - V0[v * 3 + 2];
           if (ex * ex + ey * ey + ez * ez > weldTol2) continue;
@@ -2540,7 +2568,6 @@ function mergeShells(mesh, comp, opts) {
   const QI = new Float64Array(nv0 * 3); for (let i = 0; i < nv0 * 3; i++) QI[i] = Math.round(VS[i] / q);
   // exact points: homogeneous BigInt (x, y, z, w), w > 0, reduced; original vertices keep their index with w = 1
   const PX = [], PY = [], PZ = [], PW = []; let DA = new Float64Array(Math.max(64, nv0 * 6)); let np = 0;
-  const pkey = new Map();
   const gcd = (a, b) => { if (a < 0n) a = -a; if (b < 0n) b = -b; while (b) { const t = a % b; a = b; b = t; } return a; };
   const pushPoint = (x, y, z, w) => {
     if ((np + 1) * 3 > DA.length) { const t = new Float64Array(DA.length * 2); t.set(DA); DA = t; }
@@ -2549,16 +2576,44 @@ function mergeShells(mesh, comp, opts) {
     return np++;
   };
   for (let v = 0; v < nv0; v++) pushPoint(Bg(QI[v * 3]), Bg(QI[v * 3 + 1]), Bg(QI[v * 3 + 2]), 1n);
+  // pkey: the exact points by value (reduced x, y, z, w). A hash table on the approximate coordinates (a function of
+  // the reduced values, so equal points share a slot chain) holding point ids; a hit is confirmed exactly.
+  const pkNaN = new Map();
+  let pkSize = nextPow2(Math.max(64, nv0 * 2)), pkMask = pkSize - 1, pkTab = new Int32Array(pkSize).fill(-1), pkCount = 0;
+  const f64 = new Float64Array(1), u32 = new Uint32Array(f64.buffer);
+  const dblHash = (x) => { f64[0] = x; return Math.imul(u32[0] ^ Math.imul(u32[1], 0x85EBCA6B), 0xC2B2AE35); };
+  const pkSlot = (ax, ay, az) => mix3(dblHash(ax), dblHash(ay), dblHash(az)) & pkMask;
+  const pkInsert = (id) => {
+    if ((pkCount + 1) * 2 > pkSize) {
+      const old = pkTab; pkSize *= 2; pkMask = pkSize - 1; pkTab = new Int32Array(pkSize).fill(-1);
+      for (let i = 0; i < old.length; i++) { const t = old[i]; if (t < 0) continue; let h = pkSlot(DA[t * 3], DA[t * 3 + 1], DA[t * 3 + 2]); while (pkTab[h] >= 0) h = (h + 1) & pkMask; pkTab[h] = t; }
+    }
+    let h = pkSlot(DA[id * 3], DA[id * 3 + 1], DA[id * 3 + 2]); while (pkTab[h] >= 0) h = (h + 1) & pkMask; pkTab[h] = id; pkCount++;
+  };
+  // the id of the point (x, y, z, w) with approximate coordinates (ax, ay, az), or -1
+  const pkFind = (x, y, z, w, ax, ay, az) => {
+    let h = pkSlot(ax, ay, az);
+    while (true) {
+      const t = pkTab[h]; if (t < 0) return -1;
+      if (DA[t * 3] === ax && DA[t * 3 + 1] === ay && DA[t * 3 + 2] === az && PX[t] === x && PY[t] === y && PZ[t] === z && PW[t] === w) return t;
+      h = (h + 1) & pkMask;
+    }
+  };
   {
     const used = new Uint8Array(nv0); for (let i = 0; i < nf0 * 3; i++) used[F0[i]] = 1;
-    for (let v = 0; v < nv0; v++) if (used[v]) { const key = PX[v] + ',' + PY[v] + ',' + PZ[v] + ',1'; if (!pkey.has(key)) pkey.set(key, v); }
+    for (let v = 0; v < nv0; v++) if (used[v] && pkFind(PX[v], PY[v], PZ[v], 1n, DA[v * 3], DA[v * 3 + 1], DA[v * 3 + 2]) < 0) pkInsert(v);
   }
   const addExact = (x, y, z, w) => {
     if (w < 0n) { x = -x; y = -y; z = -z; w = -w; }
     let g = gcd(gcd(x, y), gcd(z, w)); if (g > 1n) { x /= g; y /= g; z /= g; w /= g; }
-    const key = x + ',' + y + ',' + z + ',' + w;
-    let id = pkey.get(key); if (id !== undefined) return id;
-    id = pushPoint(x, y, z, w); pkey.set(key, id); return id;
+    const nw = Number(w), ax = Number(x) / nw, ay = Number(y) / nw, az = Number(z) / nw;
+    if (ax !== ax || ay !== ay || az !== az) {   // never for a real point (w > 0); kept by value all the same
+      const key = x + ',' + y + ',' + z + ',' + w;
+      let id = pkNaN.get(key); if (id !== undefined) return id;
+      id = pushPoint(x, y, z, w); pkNaN.set(key, id); return id;
+    }
+    let id = pkFind(x, y, z, w, ax, ay, az); if (id >= 0) return id;
+    id = pushPoint(x, y, z, w); pkInsert(id); return id;
   };
   // exact planes: normal from grid coordinates is exact in doubles (|component| < 2^49)
   const N = new Float64Array(nf0 * 3), KAX = new Uint8Array(nf0);
@@ -2572,7 +2627,13 @@ function mergeShells(mesh, comp, opts) {
   }
   for (let f = 0; f < nf0; f++) { const a = F0[f * 3], b = F0[f * 3 + 1], c = F0[f * 3 + 2]; if (a === b || b === c || a === c) dead0[f] = 1; }
   // exact n_f . (v - a_f) for an original vertex v, and its sign (double first, BigInt when too close to call)
-  const planeBig = (v, f) => { const a = F0[f * 3] * 3; return Bg(N[f * 3]) * Bg(QI[v * 3] - QI[a]) + Bg(N[f * 3 + 1]) * Bg(QI[v * 3 + 1] - QI[a + 1]) + Bg(N[f * 3 + 2]) * Bg(QI[v * 3 + 2] - QI[a + 2]); };
+  const planeBig = (v, f) => {
+    const a = F0[f * 3] * 3;
+    // all three products and their sums are integers below 2^53 (so exact in doubles) when the sum of magnitudes is
+    const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
+    if (Math.abs(p0) + Math.abs(p1) + Math.abs(p2) < 9007199254740992) return Bg(p0 + p1 + p2);
+    return Bg(N[f * 3]) * Bg(QI[v * 3] - QI[a]) + Bg(N[f * 3 + 1]) * Bg(QI[v * 3 + 1] - QI[a + 1]) + Bg(N[f * 3 + 2]) * Bg(QI[v * 3 + 2] - QI[a + 2]);
+  };
   const planeSign = (v, f) => {
     const a = F0[f * 3] * 3;
     const p0 = N[f * 3] * (QI[v * 3] - QI[a]), p1 = N[f * 3 + 1] * (QI[v * 3 + 1] - QI[a + 1]), p2 = N[f * 3 + 2] * (QI[v * 3 + 2] - QI[a + 2]);
@@ -2581,13 +2642,13 @@ function mergeShells(mesh, comp, opts) {
     const e = planeBig(v, f); return e > 0n ? 1 : e < 0n ? -1 : 0;
   };
   // the point where original edge (u,w) crosses the plane of face f (u and w strictly on opposite sides, or one on it)
-  const epCache = new Map();
+  const epCache = new IntTripleMap();
   const edgePlane = (u, w, f) => {
     if (u > w) { const t = u; u = w; w = t; }
-    const k = u + ',' + w + ',' + f; let id = epCache.get(k); if (id !== undefined) return id;
+    let id = epCache.get(u, w, f); if (id >= 0) return id;
     const du = planeBig(u, f), dw = planeBig(w, f), W = du - dw;
     id = addExact(PX[w] * du - PX[u] * dw, PY[w] * du - PY[u] * dw, PZ[w] * du - PZ[u] * dw, W);
-    epCache.set(k, id); return id;
+    epCache.set(u, w, f, id); return id;
   };
   // exact 2D orientation of three points in the projection that drops axis k (scaled by positive factors)
   const coordU = (k) => (k + 1) % 3, coordW = (k) => (k + 2) % 3;

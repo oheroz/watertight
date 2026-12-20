@@ -1,5 +1,29 @@
 # Changelog
 
+## 2.1.0 — unreleased
+
+Faster, safer, and more forgiving of damaged files. Repair results are
+unchanged: every speed-up was checked to give byte-identical output.
+
+- Faster on big and complex models, with less memory: merging overlapping
+  parts is up to 2.4x faster (200 overlapping parts: 229 s → 95 s), a
+  2-million-triangle model repairs in 66 s instead of 121 s and needs 2.2 GB
+  instead of 3.8 GB, and filling interior hollows is about 1.3-1.6x faster.
+- Damaged files are read correctly: capitalised ASCII keywords, decimal
+  commas (1,5) and UTF-16 text files; triangles with NaN, infinite or absurd
+  coordinates are dropped (the hole is filled) instead of being pulled to the
+  origin. A file with nothing printable left is no longer called printable.
+- The command-line tools never overwrite an existing file unless `--force` is
+  given, and never write onto their input; writes are atomic.
+- After a repair that leaves a model hollow inside, the report suggests
+  Fill interior hollows, with a button that turns it on and re-runs.
+- Long repairs show elapsed time and can be cancelled; a worker that runs out
+  of memory is restarted; changed settings are flagged until re-run; the
+  output format applies at download without a re-run; clear messages for
+  empty, truncated and non-STL files; keyboard access to the file list;
+  better layout on phones; a viewer bug that flooded the console with WebGL
+  warnings after clearing the view is fixed.
+
 ## 2.0.0 — 2026-09-27
 
 Models that were never meant to be printed, such as models exported from games,

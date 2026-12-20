@@ -171,9 +171,18 @@ node tools/watertight.js model.stl                      repair, writes model_fix
 node tools/watertight.js model.stl --fill-hollows       solid inside (gap width 0.5 % of the diagonal)
 node tools/watertight.js model.stl --fill-hollows 1 -o solid.stl
 node tools/watertight.js model.stl --solid 250          voxel rebuild at 250 voxels
+node tools/watertight.js model.stl --force              repair again, replacing an existing model_fixed.stl
 ```
 
-`--help` lists every option. The exit code is 0 when the result is clean.
+`--help` lists every option. The exit code is 0 when the result is clean, 2 when
+something is left after the repair, and 1 when nothing was done.
+
+Your files are safe: the tools never replace an existing file unless you add
+`--force`, and they never write to the input file, not even with `--force` (also
+not through a link or a differently spelled path). If `model_fixed.stl` already
+exists, the repair stops before it starts and asks for another name (`-o`) or
+`--force`. With `--force` the new file is written next to the old one first and
+then swapped in, so an interrupted run leaves the old file as it was.
 
 Checking a result independently:
 
@@ -182,6 +191,9 @@ python tools/verify_stl.py solid.stl                    closed, manifold, consis
 node tools/compare_solid.js model_fixed.stl solid.stl   material lost or added between two files
 node tools/section_png.js cut.png 0 0.5 500 a.stl b.stl cross-sections side by side, the way a slicer sees them
 ```
+
+`section_png.js` follows the same rule: an existing picture is only replaced with
+`--force`, and the picture name must end in `.png`.
 
 ## Project layout
 

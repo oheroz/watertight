@@ -2,9 +2,20 @@
 // node tools/section_png.js out.png axis pos(0..1) width file1.stl [file2.stl ...]   (files side by side)
 // axis 0/1/2 = x/y/z, pos = where along that axis (0..1 of each file's extent), width = pixels per panel;
 // CROP=u0,u1,w0,w1 limits the view (model units, u = the next axis after the cut axis, w = the one after that)
+// An existing out.png is never replaced unless --force is given; the output must end in .png and is never an input.
 const fs = require('fs'), zlib = require('zlib'), E = require('../src/engine.js');
-const [out, axisS, posS, widthS, ...files] = process.argv.slice(2);
+const { checkTarget, writeSafe } = require('./safe_write.js');
+const argv = process.argv.slice(2), force = argv.includes('--force');
+const [out, axisS, posS, widthS, ...files] = argv.filter((a) => a !== '--force');
 const axis = Number(axisS), pos = Number(posS), W = Number(widthS) || 600;
+const fail = (msg) => { console.error('Error: ' + msg); process.exit(1); };
+if (!out || !files.length || ![0, 1, 2].includes(axis) || !(pos >= 0 && pos <= 1)) {
+  console.error('usage: node tools/section_png.js out.png axis(0|1|2) pos(0..1) width file1.stl [file2.stl ...] [--force]');
+  process.exit(1);
+}
+if (!/\.png$/i.test(out)) fail(`the output ${out} does not end in .png (the first argument is the picture to write, the STL files come last)`);
+for (const f of files) if (!fs.existsSync(f)) fail('File not found: ' + f);
+try { checkTarget(out, { force, inputs: files, what: 'picture', flag: 'the first argument' }); } catch (e) { fail(e.message); }
 const u = (axis + 1) % 3, w = (axis + 2) % 3;           // image x = coordinate w (right), image y = coordinate u (down = -u)
 const load = (f) => { const b = fs.readFileSync(f); const p = E.parseSTL(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); return p; };
 const panels = files.map((f) => {
@@ -43,5 +54,5 @@ const crcT = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 
 const crc = (b) => { let c = 0xffffffff; for (const x of b) c = crcT[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
 const chunk = (t, d) => { const len = Buffer.alloc(4); len.writeUInt32BE(d.length); const td = Buffer.concat([Buffer.from(t), d]); const cr = Buffer.alloc(4); cr.writeUInt32BE(crc(td)); return Buffer.concat([len, td, cr]); };
 const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(TW, 0); ihdr.writeUInt32BE(H, 4); ihdr[8] = 8; ihdr[9] = 2;
-fs.writeFileSync(out, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]));
+try { writeSafe(out, Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]), { force, inputs: files, what: 'picture', flag: 'the first argument' }); } catch (e) { fail(e.message); }
 console.log('wrote', out, TW + 'x' + H, panels.map((p) => `${p.f.split('/').pop()} cut at ${'xyz'[axis]}=${p.c.toFixed(3)}`).join(' | '));
